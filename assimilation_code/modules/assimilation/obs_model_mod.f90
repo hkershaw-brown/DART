@@ -21,6 +21,7 @@ use time_manager_mod,     only : time_type, set_time, get_time,                 
                                  operator(/), operator(+), operator(<), operator(==), &
                                  operator(<=), operator(>=)
 use ensemble_manager_mod, only : get_ensemble_time, ensemble_type, map_task_to_pe
+use advance_member_mod,   only : set_advancing_member
 
 use mpi_utilities_mod,    only : my_task_id, task_sync, block_task, &
                                  sum_across_tasks, shell_execute, my_task_id
@@ -357,11 +358,13 @@ ENSEMBLE_MEMBERS: do i = 1, ens_handle%my_num_copies
    !------------- Block for subroutine callable adv_1step interface -----------
    if(async == 0) then
 
+      call set_advancing_member(global_ens_index)
       do while(ens_handle%time(i) < target_time)
          call adv_1step(ens_handle%vars(:, i), ens_handle%time(i))
          ens_handle%time(i) = ens_handle%time(i) + time_step
       end do
 
+      call set_advancing_member(-1)
    !-------------- End single subroutine callable adv_1step interface ---------
    else
    !-------------- Block for calling shell to advance model -------------------
