@@ -374,6 +374,10 @@ type(obs_def_type)   :: obs_def
 type(time_type)      :: obs_time
 
 logical, allocatable :: obs_probit_trans_ok(:), state_probit_trans_ok(:)
+! ailes: which state elements an observation updated, and the members' prior values. The probit round trip is not
+! exact (BNRH changes most ensembles by an ulp or two), so an element no observation updated gets its prior back.
+logical,  allocatable :: state_updated(:)
+real(r8), allocatable :: state_prior(:, :)
 logical :: allow_missing_in_state
 logical :: local_single_ss_inflate
 logical :: local_varying_ss_inflate
@@ -405,6 +409,8 @@ allocate(close_state_dist(     ens_handle%my_num_vars), &
          my_state_kind(        ens_handle%my_num_vars), &
          my_state_loc(         ens_handle%my_num_vars), &
          state_probit_trans_ok(ens_handle%my_num_vars))
+allocate(state_updated(ens_handle%my_num_vars), state_prior(ens_size, ens_handle%my_num_vars))
+state_updated = .false.
 ! end alloc
 
 ! Initialize assim_tools_module if needed
@@ -504,6 +510,7 @@ do i = 1, ens_handle%my_num_vars
       bounded_below, bounded_above, lower_bound, upper_bound)
 
    ! Convert all my state variables to appropriate probit space
+   state_prior(:, i) = ens_handle%copies(1:ens_size, i)
    call transform_to_probit(ens_size, ens_handle%copies(1:ens_size, i), dist_for_state, &
       state_dist_params(i), probit_ens, .false., &
       bounded_below, bounded_above, lower_bound, upper_bound, ierr)
@@ -791,6 +798,7 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
          obs_prior_mean, obs_prior_var, base_obs_loc, base_obs_type, obs_time, &
          net_a, grp_size, grp_beg, grp_end, i, &
          my_state_indx(state_index), final_factor, correl, local_varying_ss_inflate, inflate_only)
+      state_updated(state_index) = .true.
 
       ! Compute spatially-varying state space inflation
       if(local_varying_ss_inflate) then
@@ -838,6 +846,10 @@ end do SEQUENTIAL_OBS
 ! Do the inverse probit transform for state variables
 call transform_all_from_probit(ens_size, ens_handle%my_num_vars, ens_handle%copies, &
    state_dist_params, ens_handle%copies, state_probit_trans_ok)
+do i = 1, ens_handle%my_num_vars
+   if (.not. state_updated(i)) ens_handle%copies(1:ens_size, i) = state_prior(:, i)
+end do
+deallocate(state_updated, state_prior)
 
 ! Every pe needs to get the current my_inflate and my_inflate_sd back
 if(local_single_ss_inflate) then
