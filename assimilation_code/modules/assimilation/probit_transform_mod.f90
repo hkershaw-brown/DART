@@ -38,7 +38,7 @@ implicit none
 private
 
 public :: transform_to_probit, transform_from_probit, &
-   transform_all_from_probit
+   transform_all_from_probit, get_probit_transform_settings
 
 character(len=512)     :: errstring
 character(len=*), parameter :: source = 'probit_transform_mod.f90'
@@ -840,6 +840,19 @@ if (do_nml_file()) write(nmlfileunit,nml=probit_transform_nml)
 if (do_nml_term()) write(     *     ,nml=probit_transform_nml)
 
 end subroutine initialize_probit_transform
+
+!------------------------------------------------------------------------
+!> ailes: the namelist settings, for an external backend that does the transforms (state_update_hook_mod).
+subroutine get_probit_transform_settings(fix_bounds_out, logit_out, inverse_check_out)
+
+logical, intent(out) :: fix_bounds_out, logit_out, inverse_check_out
+
+if(.not. module_initialized) call initialize_probit_transform
+fix_bounds_out    = fix_bound_violations
+logit_out         = use_logit_instead_of_probit
+inverse_check_out = do_inverse_check
+
+end subroutine get_probit_transform_settings
 
 !------------------------------------------------------------------------
 function fix_bounds(x, bounded_below, bounded_above,  lower_bound, upper_bound)
