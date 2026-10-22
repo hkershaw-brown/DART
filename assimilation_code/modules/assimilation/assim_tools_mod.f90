@@ -8,7 +8,7 @@ module assim_tools_mod
 !> \defgroup assim_tools assim_tools_mod
 !>
 !> @{
-use      types_mod,       only : r8, i8, PI, missing_r8, digits12
+use      types_mod,       only : r8, i8, PI, missing_r8, digits12, DEG2RAD
 
 use    options_mod,       only : get_missing_ok_status
 
@@ -44,7 +44,12 @@ use         location_mod, only : location_type, get_close_type, query_location, 
                                  LocationDims, is_vertical, vertical_localization_on,     &
                                  set_vertical, has_vertical_choice, get_close_init,       &
                                  get_vertical_localization_coord, get_close_destroy,      &
-                                 set_vertical_localization_coord
+                                 set_vertical_localization_coord, get_location, set_location, &
+                                 get_dist, VERTISLEVEL, VERTISPRESSURE, VERTISHEIGHT,     &
+                                 VERTISSCALEHEIGHT
+
+use state_update_hook_mod, only : state_update_hook_active, hook_begin, hook_update, hook_finish
+use iso_c_binding,         only : c_int, c_double
 
 use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,             &
                                  compute_copy_mean_var, get_var_owner_index,              &
@@ -55,7 +60,7 @@ use mpi_utilities_mod,    only : my_task_id, broadcast_send, broadcast_recv,    
                                  read_mpi_timer, task_sync, all_reduce_min_max
 
 use adaptive_inflate_mod, only : do_obs_inflate,  do_single_ss_inflate, do_ss_inflate,    &
-                                 do_varying_ss_inflate,                                   &
+                                 do_varying_ss_inflate, get_inflation_settings,           &
                                  update_inflation, update_single_state_space_inflation,   &
                                  update_varying_state_space_inflation,                    &
                                  inflate_ens, adaptive_inflate_type,                      &
@@ -391,6 +396,14 @@ logical :: local_obs_inflate
 ! get_close_init), 2 the owner's transform and the broadcast, 3 observation increments and their probit transforms,
 ! 4 get_close_obs, 5 get_close_state, 6 the state update loop (localization, regression, inflation), 7 the
 ! observation update loop, 8 the inverse transforms; counts: close states, states updated, close obs, obs updated.
+! ailes: the state update in an external backend (state_update_hook_mod): this task's elements' locations
+! (radians), vertical coordinates, whether each may be updated, and which ones an observation updated.
+logical :: hooked
+real(c_double), allocatable :: hook_lon(:), hook_lat(:), hook_vloc(:), hook_rows(:, :)
+integer(c_int), allocatable :: hook_which(:), hook_ok(:), hook_updated(:)
+real(c_double) :: hook_norm(4), hook_obs(3), hook_bounds(4)
+logical        :: hook_enhanced
+type(location_type) :: hook_loc1, hook_loc2
 real(digits12) :: section_base, section_start
 real(r8)       :: section_time(8), section_max(8), section_count(4), section_count_max(4)
 integer(i8)    :: section_total(4)
@@ -601,6 +614,48 @@ if (close_obs_caching) then
 endif
 
 allow_missing_in_state = get_missing_ok_status()
+
+hooked = state_update_hook_active()
+if (hooked) then
+   ! What the backend reproduces of the loop below (state_update_hook_mod).
+   if (num_groups /= 1 .or. adjust_obs_impact .or. sampling_error_correction .or. &
+       adaptive_localization_threshold > 0 .or. &
+       abs(comp_cov_factor(1.5_r8, 1.0_r8) - 0.0164930555555556_r8) > 1.0e-12_r8) &
+      call error_handler(E_ERR, 'filter_assim:', &
+         'the state update hook needs one group, Gaspari-Cohn localization, no obs impact table, '// &
+         'no sampling error correction and no adaptive localization', source)
+   ! The vertical normalizations (location_nml): 1 / the distance of a unit vertical separation.
+   do j = 1, 4
+      hook_loc1 = set_location(0.0_r8, 0.0_r8, 1.0_r8, j)
+      hook_loc2 = set_location(0.0_r8, 0.0_r8, 0.0_r8, j)
+      hook_norm(j) = 1.0_r8 / get_dist(hook_loc1, hook_loc2)
+   end do
+   allocate(hook_lon(my_num_state), hook_lat(my_num_state), hook_vloc(my_num_state), &
+            hook_which(my_num_state), hook_ok(my_num_state), hook_updated(my_num_state), &
+            hook_rows(my_num_state, 3))
+   do j = 1, my_num_state
+      hook_obs = get_location(my_state_loc(j))
+      hook_lon(j)   = hook_obs(1) * DEG2RAD
+      hook_lat(j)   = hook_obs(2) * DEG2RAD
+      hook_vloc(j)  = hook_obs(3)
+      hook_which(j) = nint(query_location(my_state_loc(j), 'WHICH_VERT'))
+      hook_ok(j) = 0
+      if (state_probit_trans_ok(j)) hook_ok(j) = 1
+      if (allow_missing_in_state) then
+         if (any(ens_handle%copies(1:ens_size, j) == MISSING_R8)) hook_ok(j) = 0
+      endif
+      hook_rows(j, 1) = ens_handle%copies(ENS_INF_COPY, j)
+      hook_rows(j, 2) = ens_handle%copies(ENS_INF_SD_COPY, j)
+      hook_rows(j, 3) = ens_handle%copies(ENS_SD_COPY, j)
+   end do
+   call get_inflation_settings(inflate, hook_enhanced, hook_bounds(1), hook_bounds(2), hook_bounds(3), &
+      hook_bounds(4))
+   call hook_begin(int(ens_size, c_int), int(my_num_state, i8), ens_handle%copies(1:ens_size, :), &
+      hook_rows(:, 1), hook_rows(:, 2), hook_rows(:, 3), hook_lon, hook_lat, hook_vloc, hook_which, hook_ok, &
+      hook_norm, merge(0_c_int, 1_c_int, vertical_localization_on()), &
+      merge(1_c_int, 0_c_int, local_varying_ss_inflate), merge(1_c_int, 0_c_int, hook_enhanced), &
+      hook_bounds(1), hook_bounds(2), hook_bounds(3), hook_bounds(4), merge(1_c_int, 0_c_int, inflate_only))
+endif
 section_time(1) = read_mpi_timer(section_base)
 
 ! Loop through all the (global) observations sequentially
@@ -790,6 +845,16 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
 
    section_time(4) = section_time(4) + (read_mpi_timer(section_base) - section_start)
    section_start = read_mpi_timer(section_base)
+   if (hooked) then
+      hook_obs = get_location(base_obs_loc)
+      call hook_update(hook_obs(1) * DEG2RAD, hook_obs(2) * DEG2RAD, hook_obs(3), &
+         int(nint(query_location(base_obs_loc, 'WHICH_VERT')), c_int), cutoff_rev, 2.0_r8 * cutoff_rev, &
+         obs_prior, obs_inc, obs_prior_mean(1), obs_prior_var(1), orig_obs_prior_mean(1), &
+         orig_obs_prior_var(1), obs(1), obs_err_var)
+      section_time(6) = section_time(6) + (read_mpi_timer(section_base) - section_start)
+      section_start = read_mpi_timer(section_base)
+      num_close_states = 0
+   else
    ! Find state variables on my process that are close to observation being assimilated
    call  get_close_state_cached(gc_state, base_obs_loc, base_obs_type,      &
       my_state_loc, my_state_kind, my_state_indx, num_close_states, close_state_ind, close_state_dist,  &
@@ -840,6 +905,7 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
    end do STATE_UPDATE
    section_time(6) = section_time(6) + (read_mpi_timer(section_base) - section_start)
    section_start = read_mpi_timer(section_base)
+   endif
    section_count(3) = section_count(3) + num_close_obs
 
    if(.not. inflate_only) then
@@ -874,6 +940,14 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
    section_time(7) = section_time(7) + (read_mpi_timer(section_base) - section_start)
 end do SEQUENTIAL_OBS
 section_start = read_mpi_timer(section_base)
+
+if (hooked) then
+   call hook_finish(ens_handle%copies(1:ens_size, :), hook_rows(:, 1), hook_rows(:, 2), hook_updated)
+   ens_handle%copies(ENS_INF_COPY, :)    = hook_rows(:, 1)
+   ens_handle%copies(ENS_INF_SD_COPY, :) = hook_rows(:, 2)
+   state_updated = hook_updated /= 0
+   deallocate(hook_lon, hook_lat, hook_vloc, hook_which, hook_ok, hook_updated, hook_rows)
+endif
 
 ! Do the inverse probit transform for state variables
 call transform_all_from_probit(ens_size, ens_handle%my_num_vars, ens_handle%copies, &

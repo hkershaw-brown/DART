@@ -30,7 +30,7 @@ public :: update_inflation,                                 do_obs_inflate,     
           get_is_prior,             get_is_posterior,       do_ss_inflate,            &
           set_inflation_mean_copy,  set_inflation_sd_copy,  get_inflation_mean_copy,  &
           get_inflation_sd_copy,    do_rtps_inflate,        validate_inflate_options, &
-          print_inflation_restart_filename,                                           &
+          print_inflation_restart_filename,         get_inflation_settings,           &
           PRIOR_INF, POSTERIOR_INF, NO_INFLATION, OBS_INFLATION, VARYING_SS_INFLATION, &
           SINGLE_SS_INFLATION, RELAXATION_TO_PRIOR_SPREAD, ENHANCED_SS_INFLATION
 
@@ -145,6 +145,22 @@ end function
 
 !-------------------------------------------------------------------------------
 !>
+
+!> ailes: what an external state update (state_update_hook_mod) needs of an inflation handle: whether it is the
+!> enhanced (Gharamti 2017) spatially varying inflation, and its bounds.
+subroutine get_inflation_settings(inflation, enhanced, inf_lower_bound, inf_upper_bound, sd_lower_bound, &
+                                  sd_max_change)
+type(adaptive_inflate_type), intent(in)  :: inflation
+logical,                     intent(out) :: enhanced
+real(r8),                    intent(out) :: inf_lower_bound, inf_upper_bound, sd_lower_bound, sd_max_change
+enhanced        = do_enhanced_ss_inflate(inflation)
+inf_lower_bound = inflation%inf_lower_bound
+inf_upper_bound = inflation%inf_upper_bound
+sd_lower_bound  = inflation%sd_lower_bound
+sd_max_change   = inflation%sd_max_change
+end subroutine get_inflation_settings
+
+!-------------------------------------------------------------------------------
 
 function get_inflate_mean(inflation)
 
