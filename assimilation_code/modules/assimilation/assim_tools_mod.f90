@@ -14,7 +14,7 @@ use    options_mod,       only : get_missing_ok_status
 
 use  utilities_mod,       only : file_exist, get_unit, check_namelist_read, do_output,    &
                                  find_namelist_in_file, error_handler,   &
-                                 E_ERR, E_MSG, nmlfileunit, do_nml_file, do_nml_term,     &
+                                 E_ERR, E_MSG, E_ALLMSG, nmlfileunit, do_nml_file, do_nml_term, &
                                  open_file, close_file, timestamp
 use       sort_mod,       only : index_sort
 use random_seq_mod,       only : random_seq_type, random_gaussian, init_random_seq,       &
@@ -186,6 +186,9 @@ logical :: convert_all_state_verticals_first = .false.
 logical :: convert_all_obs_verticals_first   = .true.
 ! ailes: time filter_assim's sections (wall clock per task, min and max over tasks, in the log).
 logical :: print_section_timing = .false.
+! ailes: with a state update hook (state_update_hook_mod), also run DART's own loop and compare the two at the end
+! (the largest differences, NaNs and update flags, per task, in the log); DART's result is kept.
+logical :: compare_state_update_hook = .false.
 
 ! Not in the namelist; this var disables the experimental
 ! linear and spherical case code in the adaptive localization
@@ -209,7 +212,7 @@ namelist / assim_tools_nml / cutoff, sort_obs_inc,                         &
    distribute_mean, close_obs_caching,                                     &
    adjust_obs_impact, obs_impact_filename, allow_any_impact_values,        &
    convert_all_state_verticals_first, convert_all_obs_verticals_first,     &
-   print_section_timing
+   print_section_timing, compare_state_update_hook
 
 !============================================================================
 
@@ -401,6 +404,9 @@ logical :: local_obs_inflate
 logical :: hooked
 real(c_double), allocatable :: hook_lon(:), hook_lat(:), hook_vloc(:), hook_rows(:, :)
 integer(c_int), allocatable :: hook_which(:), hook_ok(:), hook_updated(:)
+real(c_double), allocatable :: hook_copies(:, :)
+real(r8)       :: hook_diff(6)
+logical        :: hook_compare
 real(c_double) :: hook_norm(4), hook_obs(3), hook_bounds(4)
 logical        :: hook_enhanced
 type(location_type) :: hook_loc1, hook_loc2
@@ -616,6 +622,7 @@ endif
 allow_missing_in_state = get_missing_ok_status()
 
 hooked = state_update_hook_active()
+hook_compare = hooked .and. compare_state_update_hook
 if (hooked) then
    ! What the backend reproduces of the loop below (state_update_hook_mod).
    if (num_groups /= 1 .or. adjust_obs_impact .or. sampling_error_correction .or. &
@@ -650,7 +657,10 @@ if (hooked) then
    end do
    call get_inflation_settings(inflate, hook_enhanced, hook_bounds(1), hook_bounds(2), hook_bounds(3), &
       hook_bounds(4))
-   call hook_begin(int(ens_size, c_int), int(my_num_state, i8), ens_handle%copies(1:ens_size, :), &
+   ! The members as one contiguous array: copies(1:ens_size, :) is a strided section of all the copies.
+   allocate(hook_copies(ens_size, my_num_state))
+   hook_copies = ens_handle%copies(1:ens_size, :)
+   call hook_begin(int(ens_size, c_int), int(my_num_state, i8), hook_copies, &
       hook_rows(:, 1), hook_rows(:, 2), hook_rows(:, 3), hook_lon, hook_lat, hook_vloc, hook_which, hook_ok, &
       hook_norm, merge(0_c_int, 1_c_int, vertical_localization_on()), &
       merge(1_c_int, 0_c_int, local_varying_ss_inflate), merge(1_c_int, 0_c_int, hook_enhanced), &
@@ -854,7 +864,8 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
       section_time(6) = section_time(6) + (read_mpi_timer(section_base) - section_start)
       section_start = read_mpi_timer(section_base)
       num_close_states = 0
-   else
+   endif
+   if (.not. hooked .or. hook_compare) then
    ! Find state variables on my process that are close to observation being assimilated
    call  get_close_state_cached(gc_state, base_obs_loc, base_obs_type,      &
       my_state_loc, my_state_kind, my_state_indx, num_close_states, close_state_ind, close_state_dist,  &
@@ -941,8 +952,26 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
 end do SEQUENTIAL_OBS
 section_start = read_mpi_timer(section_base)
 
-if (hooked) then
-   call hook_finish(ens_handle%copies(1:ens_size, :), hook_rows(:, 1), hook_rows(:, 2), hook_updated)
+if (hook_compare) then
+   ! Both: the backend's result against DART's (still in ens_handle), per task; DART's is kept.
+   call hook_finish(hook_copies, hook_rows(:, 1), hook_rows(:, 2), hook_updated)
+   hook_diff(1) = maxval(abs(hook_copies - ens_handle%copies(1:ens_size, :)), &
+                         mask = (hook_copies == hook_copies))
+   hook_diff(2) = count(hook_copies /= hook_copies)
+   hook_diff(3) = count((hook_updated /= 0) .neqv. state_updated)
+   hook_diff(4) = count(state_updated)
+   hook_diff(5) = maxval(abs(hook_rows(:, 1) - ens_handle%copies(ENS_INF_COPY, :)))
+   hook_diff(6) = maxval(abs(hook_rows(:, 2) - ens_handle%copies(ENS_INF_SD_COPY, :)))
+   write(msgstring, '(A,I6,A,ES12.4,A,3F14.0,A,2ES12.4)') 'HOOK_COMPARE task ', my_task_id(), &
+      ': state max |diff| ', hook_diff(1), '; NaN, update flags differing, DART updated ', hook_diff(2:4), &
+      '; inflation mean, sd max |diff| ', hook_diff(5:6)
+   call error_handler(E_ALLMSG, 'filter_assim:', msgstring)
+   deallocate(hook_copies)
+   deallocate(hook_lon, hook_lat, hook_vloc, hook_which, hook_ok, hook_updated, hook_rows)
+else if (hooked) then
+   call hook_finish(hook_copies, hook_rows(:, 1), hook_rows(:, 2), hook_updated)
+   ens_handle%copies(1:ens_size, :)      = hook_copies
+   deallocate(hook_copies)
    ens_handle%copies(ENS_INF_COPY, :)    = hook_rows(:, 1)
    ens_handle%copies(ENS_INF_SD_COPY, :) = hook_rows(:, 2)
    state_updated = hook_updated /= 0
