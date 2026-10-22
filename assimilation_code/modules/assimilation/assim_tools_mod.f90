@@ -8,7 +8,7 @@ module assim_tools_mod
 !> \defgroup assim_tools assim_tools_mod
 !>
 !> @{
-use      types_mod,       only : r8, i8, PI, missing_r8
+use      types_mod,       only : r8, i8, PI, missing_r8, digits12
 
 use    options_mod,       only : get_missing_ok_status
 
@@ -52,7 +52,7 @@ use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,   
 
 use mpi_utilities_mod,    only : my_task_id, broadcast_send, broadcast_recv,              &
                                  sum_across_tasks, task_count, start_mpi_timer,           &
-                                 read_mpi_timer, task_sync
+                                 read_mpi_timer, task_sync, all_reduce_min_max
 
 use adaptive_inflate_mod, only : do_obs_inflate,  do_single_ss_inflate, do_ss_inflate,    &
                                  do_varying_ss_inflate,                                   &
@@ -179,6 +179,8 @@ logical            :: allow_any_impact_values = .false.
 ! replicated on each task.
 logical :: convert_all_state_verticals_first = .false.
 logical :: convert_all_obs_verticals_first   = .true.
+! ailes: time filter_assim's sections (wall clock per task, min and max over tasks, in the log).
+logical :: print_section_timing = .false.
 
 ! Not in the namelist; this var disables the experimental
 ! linear and spherical case code in the adaptive localization
@@ -201,7 +203,8 @@ namelist / assim_tools_nml / cutoff, sort_obs_inc,                         &
    special_localization_obs_types, special_localization_cutoffs,           &
    distribute_mean, close_obs_caching,                                     &
    adjust_obs_impact, obs_impact_filename, allow_any_impact_values,        &
-   convert_all_state_verticals_first, convert_all_obs_verticals_first
+   convert_all_state_verticals_first, convert_all_obs_verticals_first,     &
+   print_section_timing
 
 !============================================================================
 
@@ -384,6 +387,14 @@ logical :: local_varying_ss_inflate
 logical :: local_ss_inflate
 logical :: local_obs_inflate
 
+! ailes (print_section_timing): wall seconds per section on this task, and counts: 1 setup (probit transforms,
+! get_close_init), 2 the owner's transform and the broadcast, 3 observation increments and their probit transforms,
+! 4 get_close_obs, 5 get_close_state, 6 the state update loop (localization, regression, inflation), 7 the
+! observation update loop, 8 the inverse transforms; counts: close states, states updated, close obs, obs updated.
+real(digits12) :: section_base, section_start
+real(r8)       :: section_time(8), section_max(8), section_count(4), section_count_max(4)
+integer(i8)    :: section_total(4)
+
 ! Storage for normal probit conversion, keeps prior mean and sd for all state ensemble members
 type(distribution_params_type) :: state_dist_params(ens_handle%my_num_vars)
 type(distribution_params_type) :: obs_dist_params(obs_ens_handle%my_num_vars)
@@ -415,6 +426,9 @@ state_updated = .false.
 
 ! Initialize assim_tools_module if needed
 if (.not. module_initialized) call assim_tools_init()
+section_time = 0.0_r8
+section_count = 0.0_r8
+call start_mpi_timer(section_base)
 
 !HK make window for mpi one-sided communication
 ! used for vertical conversion in get_close_obs
@@ -587,6 +601,7 @@ if (close_obs_caching) then
 endif
 
 allow_missing_in_state = get_missing_ok_status()
+section_time(1) = read_mpi_timer(section_base)
 
 ! Loop through all the (global) observations sequentially
 SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
@@ -622,6 +637,7 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
 
    ! Find out who has this observation and where it is
    call get_var_owner_index(obs_ens_handle, int(i,i8), owner, owners_index)
+   section_start = read_mpi_timer(section_base)
 
    ! Following block is done only by the owner of this observation
    !-----------------------------------------------------------------------
@@ -679,8 +695,10 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
    endif
    !-----------------------------------------------------------------------
 
+   section_time(2) = section_time(2) + (read_mpi_timer(section_base) - section_start)
    ! Everybody is doing this section, cycle if qc is bad
    if(nint(obs_qc) /= 0) cycle SEQUENTIAL_OBS
+   section_start = read_mpi_timer(section_base)
 
    !> all tasks must set the converted vertical values into the 'base' version of this loc
    !> because that's what we pass into the get_close_xxx() routines below.
@@ -746,6 +764,8 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
       end do
    endif
   
+   section_time(3) = section_time(3) + (read_mpi_timer(section_base) - section_start)
+   section_start = read_mpi_timer(section_base)
    ! Adaptive localization needs number of other observations within localization radius.
    ! Do get_close_obs first, even though state space increments are computed before obs increments.
    call  get_close_obs_cached(gc_obs, base_obs_loc, base_obs_type,      &
@@ -768,11 +788,16 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
       adaptive_cutoff_floor, num_close_obs, close_obs_ind, close_obs_dist, my_obs_type, &
       i, base_obs_loc, obs_def, localization_unit)
 
+   section_time(4) = section_time(4) + (read_mpi_timer(section_base) - section_start)
+   section_start = read_mpi_timer(section_base)
    ! Find state variables on my process that are close to observation being assimilated
    call  get_close_state_cached(gc_state, base_obs_loc, base_obs_type,      &
       my_state_loc, my_state_kind, my_state_indx, num_close_states, close_state_ind, close_state_dist,  &
       ens_handle, last_base_states_loc, last_num_close_states, num_close_states_cached,              &
       num_close_states_calls_made)
+   section_time(5) = section_time(5) + (read_mpi_timer(section_base) - section_start)
+   section_count(1) = section_count(1) + num_close_states
+   section_start = read_mpi_timer(section_base)
    !call test_close_obs_dist(close_state_dist, num_close_states, i)
 
    ! Loop through to update each of my state variables that is potentially close
@@ -799,6 +824,7 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
          net_a, grp_size, grp_beg, grp_end, i, &
          my_state_indx(state_index), final_factor, correl, local_varying_ss_inflate, inflate_only)
       state_updated(state_index) = .true.
+      section_count(2) = section_count(2) + 1.0_r8
 
       ! Compute spatially-varying state space inflation
       if(local_varying_ss_inflate) then
@@ -812,6 +838,9 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
          end do
       endif
    end do STATE_UPDATE
+   section_time(6) = section_time(6) + (read_mpi_timer(section_base) - section_start)
+   section_start = read_mpi_timer(section_base)
+   section_count(3) = section_count(3) + num_close_obs
 
    if(.not. inflate_only) then
       ! Now everybody updates their obs priors (only ones after this one)
@@ -838,10 +867,13 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
                obs_prior_mean, obs_prior_var, base_obs_loc, base_obs_type, obs_time, &
                net_a, grp_size, grp_beg, grp_end, i, &
                -1*my_obs_indx(obs_index), final_factor, correl, .false., inflate_only)
+            section_count(4) = section_count(4) + 1.0_r8
          endif
       end do OBS_UPDATE
    endif
+   section_time(7) = section_time(7) + (read_mpi_timer(section_base) - section_start)
 end do SEQUENTIAL_OBS
+section_start = read_mpi_timer(section_base)
 
 ! Do the inverse probit transform for state variables
 call transform_all_from_probit(ens_size, ens_handle%my_num_vars, ens_handle%copies, &
@@ -850,6 +882,24 @@ do i = 1, ens_handle%my_num_vars
    if (.not. state_updated(i)) ens_handle%copies(1:ens_size, i) = state_prior(:, i)
 end do
 deallocate(state_updated, state_prior)
+section_time(8) = read_mpi_timer(section_base) - section_start
+if (print_section_timing) then
+   section_max = section_time
+   call all_reduce_min_max(section_time, section_max, 8)
+   do j = 1, 4
+      call sum_across_tasks(int(section_count(j), i8), section_total(j))
+   end do
+   section_count_max = section_count
+   call all_reduce_min_max(section_count, section_count_max, 4)
+   write(msgstring, '(A,8F10.2)') 'ASSIM_TIMING min s ', section_time
+   call error_handler(E_MSG, 'filter_assim:', msgstring)
+   write(msgstring, '(A,8F10.2)') 'ASSIM_TIMING max s ', section_max
+   call error_handler(E_MSG, 'filter_assim:', msgstring)
+   write(msgstring, '(A,4I14)') 'ASSIM_TIMING counts, all tasks ', section_total
+   call error_handler(E_MSG, 'filter_assim:', msgstring)
+   write(msgstring, '(A,4F14.0)') 'ASSIM_TIMING counts, largest task ', section_count_max
+   call error_handler(E_MSG, 'filter_assim:', msgstring)
+endif
 
 ! Every pe needs to get the current my_inflate and my_inflate_sd back
 if(local_single_ss_inflate) then
