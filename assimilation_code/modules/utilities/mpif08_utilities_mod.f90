@@ -77,7 +77,8 @@ public :: initialize_mpi_utilities, finalize_mpi_utilities,                  &
           broadcast_send, broadcast_recv, shell_execute, sleep_seconds,      &
           sum_across_tasks, get_dart_mpi_comm, datasize, send_minmax_to,     &
           get_from_fwd, get_from_mean, broadcast_flag, start_mpi_timer,      &
-          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max
+          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max,   &
+          all_gather_reals
 
 character(len=*), parameter :: source = 'mpi_utilities_mod.f90'
 
@@ -1426,6 +1427,38 @@ call mpi_allreduce(MPI_IN_PLACE, min_var, num_elements, datasize, MPI_MIN, get_d
 call mpi_allreduce(MPI_IN_PLACE, max_var, num_elements, datasize, MPI_MAX, get_dart_mpi_comm(), errcode)
 
 end subroutine all_reduce_min_max
+
+!-----------------------------------------------------------------------------
+
+!> ailes: every task's sendbuf(1:sendcount), in task order, into every task's recvbuf; recvcounts(t + 1) is task
+!> t's count.
+
+subroutine all_gather_reals(sendbuf, sendcount, recvbuf, recvcounts)
+
+real(r8), intent(in)  :: sendbuf(:)
+integer,  intent(in)  :: sendcount
+real(r8), intent(out) :: recvbuf(:)
+integer,  intent(in)  :: recvcounts(:)
+
+integer :: displs(size(recvcounts)), i, errcode
+
+if ( .not. module_initialized ) then
+   write(errstring, *) 'initialize_mpi_utilities() must be called first'
+   call error_handler(E_ERR,'all_gather_reals', errstring, source)
+endif
+
+displs(1) = 0
+do i = 2, size(recvcounts)
+   displs(i) = displs(i - 1) + recvcounts(i - 1)
+end do
+call mpi_allgatherv(sendbuf, sendcount, datasize, recvbuf, recvcounts, displs, datasize, &
+                    get_dart_mpi_comm(), errcode)
+if (errcode /= MPI_SUCCESS) then
+   write(errstring, '(a,i8)') 'MPI_Allgatherv returned error code ', errcode
+   call error_handler(E_ERR,'all_gather_reals', errstring, source)
+endif
+
+end subroutine all_gather_reals
 
 !-----------------------------------------------------------------------------
 !> Broadcast logical

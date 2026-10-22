@@ -24,6 +24,21 @@
 !> The backend reproduces the loop for one group, the threed_sphere distance (exact trigonometry, the default
 !> vertical normalizations) and Gaspari-Cohn localization, without obs-impact tables or sampling-error correction;
 !> filter_assim stops with an error for any other setting.
+!>
+!> Batches (assim_tools_nml batch_observations, with dart_set_batch_hook as well): observations whose localization
+!> footprints are disjoint (horizontal distance at least the sum of their largest distances, twice their
+!> half-widths) cannot change each other's priors or a common state element or observation prior, so with a
+!> deterministic filter they can be assimilated together in any order with the sequential loop's result.
+!>
+!>   obs_begin     after begin: this task's observations (their probit-space priors, locations, whether each
+!>                 may be updated, global indices), which the backend then updates;
+!>   schedule      every task, the same: the observations' horizontal locations, largest distances and whether
+!>                 each is assimilated (DART QC 0); returns the assimilated ones in batches (order, the last
+!>                 position of each batch). Within a batch, global order; a batch follows every earlier
+!>                 observation it interacts with;
+!>   get_obs       the current priors (probit space) of some of this task's observations, before their owner
+!>                 computes their increments;
+!>   update_batch  a batch's records (every task's, gathered): the state and observation-prior updates.
 
 module state_update_hook_mod
 
@@ -32,7 +47,8 @@ use iso_c_binding, only : c_int, c_int64_t, c_double, c_funptr, c_f_procpointer,
 implicit none
 private
 
-public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook_update, hook_finish
+public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook_update, hook_finish, &
+          dart_set_batch_hook, batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, hook_update_batch
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -63,9 +79,47 @@ abstract interface
    end subroutine finish_interface
 end interface
 
+abstract interface
+   subroutine obs_begin_interface(n, copies, lon, lat, vloc, which_vert, ok, obs_index) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value      :: n
+      real(c_double),     intent(in) :: copies(*), lon(*), lat(*), vloc(*)
+      integer(c_int),     intent(in) :: which_vert(*), ok(*)
+      integer(c_int64_t), intent(in) :: obs_index(*)
+   end subroutine obs_begin_interface
+   subroutine schedule_interface(num_obs, lon, lat, maxdist, good, order, batch_end, num_batches) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value       :: num_obs
+      real(c_double),     intent(in)  :: lon(*), lat(*), maxdist(*)
+      integer(c_int),     intent(in)  :: good(*)
+      integer(c_int64_t), intent(out) :: order(*), batch_end(*), num_batches
+   end subroutine schedule_interface
+   subroutine get_obs_interface(count, local_index, copies) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int),     value       :: count
+      integer(c_int64_t), intent(in)  :: local_index(*)
+      real(c_double),     intent(out) :: copies(*)
+   end subroutine get_obs_interface
+   subroutine update_batch_interface(count, record_length, records) bind(C)
+      import :: c_int, c_double
+      integer(c_int), value      :: count, record_length
+      real(c_double), intent(in) :: records(*)
+   end subroutine update_batch_interface
+end interface
+
+!> A batch record (update_batch): the observation's global index, whether it is assimilated (its probit
+!> transforms succeeded), location (radians, vertical, which_vert), localization half-width, prior mean and
+!> variance (probit space), original prior mean and variance, value and error variance, a spare, then its prior
+!> and increments (probit space).
+integer, parameter, public :: BATCH_RECORD_HEAD = 14
+
 procedure(begin_interface),  pointer :: hook_begin  => null()
 procedure(update_interface), pointer :: hook_update => null()
 procedure(finish_interface), pointer :: hook_finish => null()
+procedure(obs_begin_interface),    pointer :: hook_obs_begin    => null()
+procedure(schedule_interface),     pointer :: hook_schedule     => null()
+procedure(get_obs_interface),      pointer :: hook_get_obs      => null()
+procedure(update_batch_interface), pointer :: hook_update_batch => null()
 
 contains
 
@@ -86,5 +140,26 @@ end subroutine dart_set_state_update_hook
 logical function state_update_hook_active()
 state_update_hook_active = associated(hook_update)
 end function state_update_hook_active
+
+!> Register the backend's batch functions (null pointers unregister them).
+subroutine dart_set_batch_hook(obs_begin, schedule, get_obs, update_batch) bind(C, name='dart_set_batch_hook')
+type(c_funptr), value :: obs_begin, schedule, get_obs, update_batch
+if (c_associated(obs_begin) .and. c_associated(schedule) .and. c_associated(get_obs) .and. &
+    c_associated(update_batch)) then
+   call c_f_procpointer(obs_begin,    hook_obs_begin)
+   call c_f_procpointer(schedule,     hook_schedule)
+   call c_f_procpointer(get_obs,      hook_get_obs)
+   call c_f_procpointer(update_batch, hook_update_batch)
+else
+   hook_obs_begin    => null()
+   hook_schedule     => null()
+   hook_get_obs      => null()
+   hook_update_batch => null()
+endif
+end subroutine dart_set_batch_hook
+
+logical function batch_hook_active()
+batch_hook_active = associated(hook_update_batch)
+end function batch_hook_active
 
 end module state_update_hook_mod

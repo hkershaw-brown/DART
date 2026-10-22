@@ -53,7 +53,8 @@ public :: initialize_mpi_utilities, finalize_mpi_utilities,                  &
           broadcast_send, broadcast_recv, shell_execute, sleep_seconds,      &
           sum_across_tasks, get_dart_mpi_comm, datasize, send_minmax_to,     &
           get_from_fwd, get_from_mean, broadcast_flag, start_mpi_timer,      &
-          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max
+          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max,   &
+          all_gather_reals
 
 character(len=*), parameter :: source = 'null_mpi_utilities_mod.f90'
 
@@ -385,6 +386,22 @@ real(r8), intent(inout) :: min_var(num_elements)
 real(r8), intent(inout) :: max_var(num_elements)
 
 end subroutine all_reduce_min_max
+
+!-----------------------------------------------------------------------------
+
+!> ailes: every task's sendbuf(1:sendcount), in task order, into every task's recvbuf; recvcounts(t + 1) is task
+!> t's count. With one task, a copy.
+
+subroutine all_gather_reals(sendbuf, sendcount, recvbuf, recvcounts)
+
+real(r8), intent(in)  :: sendbuf(:)
+integer,  intent(in)  :: sendcount
+real(r8), intent(out) :: recvbuf(:)
+integer,  intent(in)  :: recvcounts(:)
+
+recvbuf(1:sendcount) = sendbuf(1:sendcount)
+
+end subroutine all_gather_reals
 
 !-----------------------------------------------------------------------------
 

@@ -48,8 +48,10 @@ use         location_mod, only : location_type, get_close_type, query_location, 
                                  get_dist, VERTISLEVEL, VERTISPRESSURE, VERTISHEIGHT,     &
                                  VERTISSCALEHEIGHT
 
-use state_update_hook_mod, only : state_update_hook_active, hook_begin, hook_update, hook_finish
-use iso_c_binding,         only : c_int, c_double
+use state_update_hook_mod, only : state_update_hook_active, hook_begin, hook_update, hook_finish, &
+                                  batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, &
+                                  hook_update_batch, BATCH_RECORD_HEAD
+use iso_c_binding,         only : c_int, c_int64_t, c_double
 
 use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,             &
                                  compute_copy_mean_var, get_var_owner_index,              &
@@ -57,7 +59,8 @@ use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,   
 
 use mpi_utilities_mod,    only : my_task_id, broadcast_send, broadcast_recv,              &
                                  sum_across_tasks, task_count, start_mpi_timer,           &
-                                 read_mpi_timer, task_sync, all_reduce_min_max
+                                 read_mpi_timer, task_sync, all_reduce_min_max,           &
+                                 all_gather_reals
 
 use adaptive_inflate_mod, only : do_obs_inflate,  do_single_ss_inflate, do_ss_inflate,    &
                                  do_varying_ss_inflate, get_inflation_settings,           &
@@ -190,6 +193,9 @@ logical :: print_section_timing = .false.
 ! ailes: with a state update hook (state_update_hook_mod), also run DART's own loop and compare the two at the end
 ! (the largest differences, NaNs and update flags, per task, in the log); DART's result is kept.
 logical :: compare_state_update_hook = .false.
+! ailes: with a state update hook that batches (state_update_hook_mod) and no comparison, assimilate observations
+! that cannot interact together: the same result as the sequential loop, with one exchange per batch.
+logical :: batch_observations = .false.
 
 ! Not in the namelist; this var disables the experimental
 ! linear and spherical case code in the adaptive localization
@@ -213,7 +219,7 @@ namelist / assim_tools_nml / cutoff, sort_obs_inc,                         &
    distribute_mean, close_obs_caching,                                     &
    adjust_obs_impact, obs_impact_filename, allow_any_impact_values,        &
    convert_all_state_verticals_first, convert_all_obs_verticals_first,     &
-   print_section_timing, compare_state_update_hook
+   print_section_timing, compare_state_update_hook, batch_observations
 
 !============================================================================
 
@@ -420,6 +426,21 @@ real(r8)       :: section_time(8), section_max(8), section_count(4), section_cou
 ! ailes: the setup's parts: before the state's metadata (windows, the observations' locations), the state's metadata
 ! and transforms, then until the hook (the observations' transforms, get_close_init), the hook's setup and begin.
 real(r8)       :: setup_time(4), setup_max(4)
+! ailes: observations in batches (state_update_hook_mod): every observation's horizontal location (radians),
+! largest distance and whether it is assimilated; the schedule; per batch, this task's observations in it (local
+! and global indices, current priors) and the records sent and gathered; this task's observations for the
+! backend.
+logical        :: hook_batches
+integer        :: record_length, num_mine, m, filter_kind
+integer(i8)    :: batch, batch_first, batch_last, k, batch_largest
+integer(c_int64_t) :: num_batches
+integer(c_int64_t), allocatable :: batch_order(:), batch_end(:), batch_mine(:), batch_global(:)
+integer(c_int), allocatable :: batch_good(:), batch_obs_which(:), batch_obs_ok(:)
+integer,        allocatable :: batch_counts(:)
+real(c_double), allocatable :: batch_lon(:), batch_lat(:), batch_maxdist(:), batch_priors(:, :)
+real(c_double), allocatable :: batch_send(:), batch_recv(:), batch_obs_copies(:, :)
+real(c_double), allocatable :: batch_obs_lon(:), batch_obs_lat(:), batch_obs_vloc(:)
+real(r8)       :: batch_tasks(1), batch_ok
 integer(i8)    :: section_total(4)
 
 ! Storage for normal probit conversion, keeps prior mean and sd for all state ensemble members
@@ -451,6 +472,8 @@ allocate(close_state_dist(     ens_handle%my_num_vars), &
 hooked = state_update_hook_active()
 hook_compare = hooked .and. compare_state_update_hook
 hook_transforms = hooked .and. .not. hook_compare
+hook_batches = hook_transforms .and. batch_observations .and. batch_hook_active()
+num_batches = 0
 allocate(state_updated(ens_handle%my_num_vars), &
          state_prior(ens_size, merge(0, ens_handle%my_num_vars, hook_transforms)))
 state_updated = .false.
@@ -722,13 +745,200 @@ if (hooked) then
       hook_bounds(1), hook_bounds(2), hook_bounds(3), hook_bounds(4), merge(1_c_int, 0_c_int, inflate_only), &
       merge(1_c_int, 0_c_int, allow_missing_in_state))
 endif
+if (hook_batches) then
+   ! What batches need besides the hook: no single state-space inflation (a value passed from observation to
+   ! observation), no localization diagnostics, and deterministic increments (checked below), so that the
+   ! owner's increments are every task's.
+   if (local_single_ss_inflate .or. output_localization_diagnostics) &
+      call error_handler(E_ERR, 'filter_assim:', 'batch_observations needs no single state-space inflation '// &
+         'and no localization diagnostics', source)
+   ! This task's observations on the backend: probit-space priors, locations, whether each may be updated (as
+   ! the sequential loop's observation update: probit transform ok, no member missing; and DART QC 0) and
+   ! global indices.
+   allocate(batch_obs_copies(ens_size, my_num_obs), batch_obs_lon(my_num_obs), batch_obs_lat(my_num_obs), &
+            batch_obs_vloc(my_num_obs), batch_obs_which(my_num_obs), batch_obs_ok(my_num_obs))
+   do j = 1, my_num_obs
+      hook_obs = get_location(my_obs_loc(j))
+      batch_obs_lon(j)   = hook_obs(1) * DEG2RAD
+      batch_obs_lat(j)   = hook_obs(2) * DEG2RAD
+      batch_obs_vloc(j)  = hook_obs(3)
+      batch_obs_which(j) = nint(query_location(my_obs_loc(j), 'WHICH_VERT'))
+      batch_obs_ok(j) = 0
+      if (nint(obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, j)) == 0) then
+         if (obs_probit_trans_ok(j)) batch_obs_ok(j) = 1
+         if (any(obs_ens_handle%copies(1:ens_size, j) == MISSING_R8)) batch_obs_ok(j) = 0
+      endif
+   end do
+   batch_obs_copies = obs_ens_handle%copies(1:ens_size, :)
+   call hook_obs_begin(int(my_num_obs, c_int64_t), batch_obs_copies, batch_obs_lon, batch_obs_lat, &
+      batch_obs_vloc, batch_obs_which, batch_obs_ok, my_obs_indx)
+   deallocate(batch_obs_copies, batch_obs_lon, batch_obs_lat, batch_obs_vloc, batch_obs_which)
+
+   ! Every observation's horizontal location and largest distance (from the sequence every task holds), and
+   ! whether it is assimilated (DART QC 0, from its owner).
+   allocate(batch_lon(obs_ens_handle%num_vars), batch_lat(obs_ens_handle%num_vars), &
+            batch_maxdist(obs_ens_handle%num_vars), batch_good(obs_ens_handle%num_vars), &
+            batch_order(obs_ens_handle%num_vars), batch_end(obs_ens_handle%num_vars), &
+            batch_counts(task_count()), batch_send(2 * max(my_num_obs, 1)), &
+            batch_recv(max(2 * obs_ens_handle%num_vars, int(task_count(), i8))))
+   do i = 1, obs_ens_handle%num_vars
+      call get_obs_from_key(obs_seq, keys(i), observation)
+      call get_obs_def(observation, obs_def)
+      hook_obs = get_location(get_obs_def_location(obs_def))
+      batch_lon(i) = hook_obs(1) * DEG2RAD
+      batch_lat(i) = hook_obs(2) * DEG2RAD
+      base_obs_type = get_obs_def_type_of_obs(obs_def)
+      if (base_obs_type > 0) then
+         base_obs_kind = get_quantity_for_type_of_obs(base_obs_type)
+         batch_maxdist(i) = 2.0_r8 * cutoff_list(base_obs_type)
+      else
+         call get_state_meta_data(-1 * int(base_obs_type,i8), dummyloc, base_obs_kind)  ! identity obs
+         batch_maxdist(i) = 2.0_r8 * cutoff
+      endif
+      call obs_inc_info(base_obs_kind, filter_kind, bounded_below, bounded_above, lower_bound, upper_bound)
+      if (filter_kind /= EAKF .and. filter_kind /= UNBOUNDED_RHF .and. filter_kind /= BOUNDED_NORMAL_RHF .and. &
+          filter_kind /= GAMMA_FILTER) &
+         call error_handler(E_ERR, 'filter_assim:', 'batch_observations needs deterministic observation '// &
+            'increments (EAKF, RHF, bounded normal RHF, gamma)', source)
+   end do
+   batch_counts = 1
+   call all_gather_reals([real(my_num_obs, r8)], 1, batch_recv, batch_counts)
+   batch_counts = 2 * nint(batch_recv(1:task_count()))
+   do j = 1, my_num_obs
+      batch_send(2 * j - 1) = real(my_obs_indx(j), r8)
+      batch_send(2 * j)     = 0.0_r8
+      if (nint(obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, j)) == 0) batch_send(2 * j) = 1.0_r8
+   end do
+   call all_gather_reals(batch_send, 2 * my_num_obs, batch_recv, batch_counts)
+   do k = 1, obs_ens_handle%num_vars
+      batch_good(nint(batch_recv(2 * k - 1))) = nint(batch_recv(2 * k))
+   end do
+   call hook_schedule(int(obs_ens_handle%num_vars, c_int64_t), batch_lon, batch_lat, batch_maxdist, &
+      batch_good, batch_order, batch_end, num_batches)
+   batch_largest = 0
+   do batch = 1, num_batches
+      batch_first = 1
+      if (batch > 1) batch_first = batch_end(batch - 1) + 1
+      batch_largest = max(batch_largest, batch_end(batch) - batch_first + 1)
+   end do
+   write(msgstring, '(A,I10,A,I10,A,I8)') 'BATCHES: ', sum(batch_good), ' observations assimilated in ', &
+      num_batches, ' batches, largest ', batch_largest
+   call error_handler(E_MSG, 'filter_assim:', msgstring)
+   record_length = BATCH_RECORD_HEAD + 2 * ens_size
+   deallocate(batch_lon, batch_lat, batch_maxdist, batch_good, batch_send, batch_recv)
+   batch_largest = max(batch_largest, 1_i8)
+   allocate(batch_send(record_length * batch_largest), batch_recv(record_length * batch_largest), &
+            batch_mine(batch_largest), batch_global(batch_largest), batch_priors(ens_size, batch_largest))
+endif
 section_time(1) = read_mpi_timer(section_base)
 setup_time(4) = section_time(1) - setup_time(3)
 setup_time(3) = setup_time(3) - setup_time(2)
 setup_time(2) = setup_time(2) - setup_time(1)
 
-! Loop through all the (global) observations sequentially
-SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
+! ailes: the observations in batches (state_update_hook_mod). Per batch, each owner computes its observations'
+! increments from their current priors (on the backend) as the sequential loop does, every task gathers every
+! owner's records, and the backend updates the state and the observation priors.
+BATCHES: do batch = 1, merge(num_batches, 0_c_int64_t, hook_batches)
+   section_start = read_mpi_timer(section_base)
+   batch_first = 1
+   if (batch > 1) batch_first = batch_end(batch - 1) + 1
+   batch_last = batch_end(batch)
+   ! This task's observations in the batch and their current priors, and every task's share of the records
+   num_mine = 0
+   batch_counts = 0
+   do k = batch_first, batch_last
+      call get_var_owner_index(obs_ens_handle, batch_order(k), owner, owners_index)
+      j = map_pe_to_task(obs_ens_handle, owner) + 1
+      batch_counts(j) = batch_counts(j) + record_length
+      if (obs_ens_handle%my_pe /= owner) cycle
+      num_mine = num_mine + 1
+      batch_mine(num_mine)   = owners_index
+      batch_global(num_mine) = batch_order(k)
+   end do
+   if (num_mine > 0) call hook_get_obs(int(num_mine, c_int), batch_mine, batch_priors)
+   do m = 1, num_mine
+      i = int(batch_global(m))
+      owners_index = int(batch_mine(m))
+      call get_obs_from_key(obs_seq, keys(i), observation)
+      call get_obs_def(observation, obs_def)
+      obs_err_var = get_obs_def_error_variance(obs_def)
+      base_obs_type = get_obs_def_type_of_obs(obs_def)
+      if (base_obs_type > 0) then
+         base_obs_kind = get_quantity_for_type_of_obs(base_obs_type)
+         cutoff_rev = cutoff_list(base_obs_type)
+      else
+         call get_state_meta_data(-1 * int(base_obs_type,i8), dummyloc, base_obs_kind)  ! identity obs
+         cutoff_rev = cutoff
+      endif
+      call get_obs_values(observation, obs, obs_val_index)
+      obs_qc = obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, owners_index)
+      orig_obs_prior_mean = obs_ens_handle%copies(OBS_PRIOR_MEAN_START:OBS_PRIOR_MEAN_END, owners_index)
+      orig_obs_prior_var  = obs_ens_handle%copies(OBS_PRIOR_VAR_START:OBS_PRIOR_VAR_END, owners_index)
+      obs_prior = batch_priors(:, m)
+      obs_inc = 0.0_r8
+      obs_prior_mean = 0.0_r8
+      obs_prior_var = 0.0_r8
+      batch_ok = 0.0_r8
+      if (nint(obs_qc) == 0) then
+         ! The sequential loop's owner and increments: the prior back from probit space, the increments, both
+         ! to probit space.
+         if (obs_probit_trans_ok(owners_index)) call transform_from_probit(ens_size, batch_priors(:, m), &
+            obs_dist_params(owners_index), obs_prior)
+         call obs_increment(obs_prior, ens_size, obs(1), obs_err_var, base_obs_kind, obs_inc, inflate, &
+            my_inflate, my_inflate_sd, net_a(1))
+         obs_post = obs_prior + obs_inc
+         call probit_dist_info(base_obs_kind, .false., .false., dist_for_obs, &
+            bounded_below, bounded_above, lower_bound, upper_bound)
+         call transform_to_probit(ens_size, obs_prior, dist_for_obs, temp_dist_params, probit_obs_prior, &
+            .false., bounded_below, bounded_above, lower_bound, upper_bound, ierr)
+         if (ierr == 0) then
+            call transform_to_probit(ens_size, obs_post, dist_for_obs, temp_dist_params, probit_obs_post, &
+               .true., bounded_below, bounded_above, lower_bound, upper_bound, ierr)
+            call deallocate_distribution_params(temp_dist_params)
+         endif
+         if (ierr == 0) then
+            obs_prior = probit_obs_prior
+            obs_post  = probit_obs_post
+            obs_inc   = obs_post - obs_prior
+            obs_prior_mean(1) = sum(obs_prior) / ens_size
+            obs_prior_var(1)  = sum((obs_prior - obs_prior_mean(1))**2) / (ens_size - 1)
+            if (obs_prior_var(1) < 0.0_r8) obs_prior_var(1) = 0.0_r8
+            batch_ok = 1.0_r8
+         endif
+      endif
+      ! The record (state_update_hook_mod), at the observation's location in the localization coordinate
+      j = (m - 1) * record_length
+      hook_obs = get_location(my_obs_loc(owners_index))
+      batch_send(j + 1)  = real(i, r8)
+      batch_send(j + 2)  = batch_ok
+      batch_send(j + 3)  = hook_obs(1) * DEG2RAD
+      batch_send(j + 4)  = hook_obs(2) * DEG2RAD
+      batch_send(j + 5)  = hook_obs(3)
+      batch_send(j + 6)  = query_location(my_obs_loc(owners_index), 'WHICH_VERT')
+      batch_send(j + 7)  = cutoff_rev
+      batch_send(j + 8)  = obs_prior_mean(1)
+      batch_send(j + 9)  = obs_prior_var(1)
+      batch_send(j + 10) = orig_obs_prior_mean(1)
+      batch_send(j + 11) = orig_obs_prior_var(1)
+      batch_send(j + 12) = obs(1)
+      batch_send(j + 13) = obs_err_var
+      batch_send(j + 14) = 0.0_r8
+      batch_send(j + BATCH_RECORD_HEAD + 1:j + BATCH_RECORD_HEAD + ens_size) = obs_prior
+      batch_send(j + BATCH_RECORD_HEAD + ens_size + 1:j + record_length) = obs_inc
+   end do
+   section_time(3) = section_time(3) + (read_mpi_timer(section_base) - section_start)
+   section_start = read_mpi_timer(section_base)
+   call all_gather_reals(batch_send, num_mine * record_length, batch_recv, batch_counts)
+   section_time(2) = section_time(2) + (read_mpi_timer(section_base) - section_start)
+   section_start = read_mpi_timer(section_base)
+   call hook_update_batch(int(batch_last - batch_first + 1, c_int), int(record_length, c_int), batch_recv)
+   section_time(6) = section_time(6) + (read_mpi_timer(section_base) - section_start)
+end do BATCHES
+if (hook_batches) deallocate(batch_order, batch_end, batch_counts, batch_send, batch_recv, batch_mine, &
+                             batch_global, batch_priors, batch_obs_ok)
+
+! Loop through all the (global) observations sequentially (ailes: none in batches)
+SEQUENTIAL_OBS: do i = 1, merge(0_i8, obs_ens_handle%num_vars, hook_batches)
    ! Some compilers do not like mod by 0, so test first.
    if (print_every_nth_obs > 0) nth_obs = mod(i, print_every_nth_obs)
 
