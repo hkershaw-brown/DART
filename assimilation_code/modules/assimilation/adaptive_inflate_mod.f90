@@ -68,7 +68,7 @@ integer, parameter :: ENHANCED_SS_INFLATION      = 5
 ! Type to keep track of information for inflation
 type adaptive_inflate_type
    private
-   integer               :: inflation_flavor
+   integer               :: inflation_flavor = NO_INFLATION  ! ailes: a handle never initialized inflates nothing
    integer               :: inflation_sub_flavor
    logical               :: output_restart = .false.
    logical               :: deterministic

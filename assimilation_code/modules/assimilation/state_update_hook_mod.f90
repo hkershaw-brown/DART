@@ -44,6 +44,20 @@
 !>                 computes their increments;
 !>   update_batch  a batch's records (every task's, gathered): the state and observation-prior updates.
 !>
+!> The batch loop on the device (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.1; dart_set_batch_device_hook, mode 1 or 2):
+!>
+!>   obs_all       after schedule, every task: every observation of the window (every task's, gathered) as
+!>                 OBS_ALL_HEAD scalars and its probit-space and physical priors;
+!>   run_batches   mode 1, every task, instead of the batch loop: the backend computes each batch's increments
+!>                 itself (from every observation's prior, as the owner would) and updates its elements and every
+!>                 observation's prior, with no record exchange. Mode 2 keeps the loop, and the backend checks the
+!>                 records' increments against its own.
+!>
+!> The advance without transposes (§5.2.2 G6.2; dart_set_advance_hook): filter's model advance hands the backend
+!> this task's var-complete copies (DART's round-robin elements), which it exchanges directly with the members
+!> (each member's analysis slices out, its prior slices back), instead of all_copies_to_all_vars, advance_state
+!> and all_vars_to_all_copies.
+!>
 !> An ensemble-variational centre (DATA_ASSIMILATION_PLAN.md §5.3.1; with batches, and dart_set_envar_hook):
 !>
 !>   envar         after obs_begin, every task: this task's observations in physical space (their prior
@@ -77,7 +91,9 @@ private
 public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook_update, hook_finish, &
           dart_set_batch_hook, batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, hook_update_batch, &
           dart_set_envar_hook, envar_hook_active, hook_envar, &
-          dart_set_fo_hook, fo_hook_mode, hook_fo_window, hook_fo_get, hook_fo_compare, hook_fo_done
+          dart_set_fo_hook, fo_hook_mode, hook_fo_window, hook_fo_get, hook_fo_compare, hook_fo_done, &
+          dart_set_batch_device_hook, batch_device_mode, hook_obs_all, hook_run_batches, &
+          dart_set_advance_hook, advance_hook_active, hook_advance
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -165,6 +181,20 @@ abstract interface
    end subroutine fo_compare_interface
    subroutine fo_done_interface() bind(C)
    end subroutine fo_done_interface
+   subroutine obs_all_interface(n, record_length, records) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value      :: n
+      integer(c_int),     value      :: record_length
+      real(c_double),     intent(in) :: records(*)
+   end subroutine obs_all_interface
+   subroutine run_batches_interface() bind(C)
+   end subroutine run_batches_interface
+   subroutine advance_interface(ens_size, my_num_vars, num_copies, copies, target_days, target_seconds) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int),     value         :: ens_size, num_copies, target_days, target_seconds
+      integer(c_int64_t), value         :: my_num_vars
+      real(c_double),     intent(inout) :: copies(*)
+   end subroutine advance_interface
 end interface
 
 !> A batch record (update_batch): the observation's global index, whether it is assimilated (its probit
@@ -172,6 +202,12 @@ end interface
 !> variance (probit space), original prior mean and variance, value and error variance, vertical normalization (as
 !> update's), then its prior and increments (probit space).
 integer, parameter, public :: BATCH_RECORD_HEAD = 14
+!> An obs_all record: the global index; DART QC 0; the setup probit transform succeeded; the prior may be updated
+!> (obs_begin's ok); location (radians, vertical, which_vert); localization half-width; vertical normalization;
+!> original prior mean and variance; value; error variance; filter (1 EAKF, 2 bounded normal RHF, 0 other) and its
+!> bounds (flags 2 below + 4 above, lower, upper); extended-state distribution (1 bounded normal rank histogram,
+!> 0 normal, plus the bound flags) and its bounds; 3 spare; then the prior in probit space and in physical space.
+integer, parameter, public :: OBS_ALL_HEAD = 24
 
 procedure(begin_interface),  pointer :: hook_begin  => null()
 procedure(update_interface), pointer :: hook_update => null()
@@ -186,6 +222,10 @@ procedure(fo_get_interface),       pointer :: hook_fo_get       => null()
 procedure(fo_compare_interface),   pointer :: hook_fo_compare   => null()
 procedure(fo_done_interface),      pointer :: hook_fo_done      => null()
 integer :: fo_mode = 0
+procedure(obs_all_interface),      pointer :: hook_obs_all      => null()
+procedure(run_batches_interface),  pointer :: hook_run_batches  => null()
+integer :: device_mode = 0
+procedure(advance_interface),      pointer :: hook_advance      => null()
 
 contains
 
@@ -227,6 +267,41 @@ end subroutine dart_set_batch_hook
 logical function batch_hook_active()
 batch_hook_active = associated(hook_update_batch)
 end function batch_hook_active
+
+!> Register the batch loop on the device (G6.1): mode 1 runs it there, 2 checks the host loop's increments; null
+!> pointers or mode 0 unregister it.
+subroutine dart_set_batch_device_hook(obs_all, run_batches, mode) bind(C, name='dart_set_batch_device_hook')
+type(c_funptr), value :: obs_all, run_batches
+integer(c_int), value :: mode
+if (c_associated(obs_all) .and. c_associated(run_batches) .and. mode > 0) then
+   call c_f_procpointer(obs_all,     hook_obs_all)
+   call c_f_procpointer(run_batches, hook_run_batches)
+   device_mode = mode
+else
+   hook_obs_all     => null()
+   hook_run_batches => null()
+   device_mode = 0
+endif
+end subroutine dart_set_batch_device_hook
+
+!> 0 the host's batch loop, 1 the device's, 2 the host's checked by the device.
+integer function batch_device_mode()
+batch_device_mode = device_mode
+end function batch_device_mode
+
+!> Register the advance without transposes (G6.2; a null pointer unregisters it).
+subroutine dart_set_advance_hook(advance) bind(C, name='dart_set_advance_hook')
+type(c_funptr), value :: advance
+if (c_associated(advance)) then
+   call c_f_procpointer(advance, hook_advance)
+else
+   hook_advance => null()
+endif
+end subroutine dart_set_advance_hook
+
+logical function advance_hook_active()
+advance_hook_active = associated(hook_advance)
+end function advance_hook_active
 
 !> Register the backend's ensemble-variational centre (a null pointer unregisters it).
 subroutine dart_set_envar_hook(envar) bind(C, name='dart_set_envar_hook')

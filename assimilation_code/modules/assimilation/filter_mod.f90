@@ -5,7 +5,7 @@
 module filter_mod
 
 !------------------------------------------------------------------------------
-use types_mod,             only : r8, i8, missing_r8, metadatalength, MAX_NUM_DOMS, MAX_FILES
+use types_mod,             only : r8, i8, missing_r8, metadatalength, MAX_NUM_DOMS, MAX_FILES, digits12
 
 use options_mod,           only : get_missing_ok_status, set_missing_ok_status
 
@@ -26,7 +26,7 @@ use obs_def_mod,           only : obs_def_type, get_obs_def_error_variance, get_
 use obs_def_utilities_mod, only : set_debug_fwd_op
 
 use time_manager_mod,      only : time_type, get_time, set_time, operator(/=), operator(>),   &
-                                  operator(-), print_time
+                                  operator(-), print_time, operator(+)
 
 use utilities_mod,         only : error_handler, E_ERR, E_MSG, E_DBG,                         &
                                   logfileunit, nmlfileunit, timestamp,                        &
@@ -35,7 +35,10 @@ use utilities_mod,         only : error_handler, E_ERR, E_MSG, E_DBG,           
                                   set_multiple_filename_lists, find_textfile_dims
 
 use assim_model_mod,       only : static_init_assim_model, get_model_size,                    &
-                                  end_assim_model,  get_state_meta_data
+                                  end_assim_model,  get_state_meta_data, get_model_time_step
+
+use state_update_hook_mod, only : advance_hook_active, hook_advance
+use iso_c_binding,         only : c_int, c_int64_t
 
 use assim_tools_mod,       only : filter_assim, set_assim_tools_trace, test_state_copies
 use obs_model_mod,         only : move_ahead, advance_state, set_obs_model_trace
@@ -62,7 +65,7 @@ use adaptive_inflate_mod,  only : do_ss_inflate, mean_from_restart, sd_from_rest
                                   ENHANCED_SS_INFLATION
 
 use mpi_utilities_mod,     only : my_task_id, task_sync, broadcast_send, broadcast_recv,      &
-                                  task_count
+                                  task_count, start_mpi_timer, read_mpi_timer, all_reduce_min_max
 
 use perturb_mod,           only : perturb_ensemble
 
@@ -333,6 +336,10 @@ type(ensemble_type)         :: state_ens_handle, obs_fwd_op_ens_handle, qc_ens_h
 type(obs_sequence_type)     :: seq
 type(time_type)             :: time1, first_obs_time, last_obs_time
 type(time_type)             :: curr_ens_time, next_ens_time, window_time
+! ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.0): each cycle's times (s) before the prior forward operators: to copies,
+! the advance, to vars, the mean and spread after it, the next window's setup, the prior inflation
+real(digits12)              :: cycle_base, cycle_start
+real(r8)                    :: cycle_time(6), cycle_max(6)
 
 integer,    allocatable :: keys(:)
 integer(i8)             :: model_size
@@ -686,6 +693,7 @@ AdvanceTime : do
    call trace_message('Top of main advance time loop')
 
    time_step_number = time_step_number + 1
+   cycle_time = 0.0_r8  ! G6.0: a window without an advance reports 0 for it
    write(msgstring , '(A,I5)') &
       'Main assimilation loop, starting iteration', time_step_number
    call trace_message(' ', ' ', -1)
@@ -743,18 +751,34 @@ AdvanceTime : do
       call     trace_message('Before running model')
       call timestamp_message('Before running model', sync=.true.)
 
+      call start_mpi_timer(cycle_base)
+      cycle_start = read_mpi_timer(cycle_base)
+      if (advance_hook_active()) then
+         ! ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.2): the members get this task's var-complete slices directly
+         call ailes_advance(state_ens_handle, ens_size, next_ens_time)
+         cycle_time(2) = read_mpi_timer(cycle_base) - cycle_start
+         cycle_start = read_mpi_timer(cycle_base)
+      else
       ! make sure storage is allocated in ensemble manager for vars.
       call allocate_vars(state_ens_handle)
 
       call all_copies_to_all_vars(state_ens_handle)
+      cycle_time(1) = read_mpi_timer(cycle_base) - cycle_start
+      cycle_start = read_mpi_timer(cycle_base)
 
       call advance_state(state_ens_handle, ens_size, next_ens_time, async, &
               adv_ens_command, tasks_per_model_advance, file_info_output, file_info_input)
+      cycle_time(2) = read_mpi_timer(cycle_base) - cycle_start
+      cycle_start = read_mpi_timer(cycle_base)
 
       call all_vars_to_all_copies(state_ens_handle)
+      cycle_time(3) = read_mpi_timer(cycle_base) - cycle_start
+      cycle_start = read_mpi_timer(cycle_base)
+      endif
 
       ! updated mean and spread after the model advance
       call compute_copy_mean_sd(state_ens_handle, 1, ens_size, ENS_MEAN_COPY, ENS_SD_COPY)
+      cycle_time(4) = read_mpi_timer(cycle_base) - cycle_start
 
       ! update so curr time is accurate.
       curr_ens_time = next_ens_time
@@ -770,6 +794,8 @@ AdvanceTime : do
       call trace_message('Model does not need to run; data already at required time', 'filter:', -1)
    endif
 
+   call start_mpi_timer(cycle_base)
+   cycle_start = read_mpi_timer(cycle_base)
    call trace_message('Before setup for next group of observations')
    write(msgstring, '(A,I7)') 'Number of observations to be assimilated', &
       num_obs_in_set
@@ -795,6 +821,7 @@ AdvanceTime : do
    call get_time_range_keys(seq, key_bounds, num_obs_in_set, keys)
 
    call trace_message('After  setup for next group of observations')
+   cycle_time(5) = read_mpi_timer(cycle_base) - cycle_start
 
    ! Write out forecast file(s). This contains the incoming ensemble members and potentially
    ! mean, sd, inflation values if requested.
@@ -818,6 +845,7 @@ AdvanceTime : do
       endif
    endif
 
+   cycle_start = read_mpi_timer(cycle_base)
    if(do_ss_inflate(prior_inflate)) then
       call trace_message('Before prior inflation damping and prep')
 
@@ -839,6 +867,18 @@ AdvanceTime : do
    if ( do_rtps_inflate(post_inflate) ) &
       call compute_copy_mean_sd(state_ens_handle, 1, ens_size, ENS_MEAN_COPY, &
                                    SPARE_PRIOR_SPREAD)
+
+   ! ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.0): this cycle's times before the prior forward operators, min and
+   ! max over the tasks: to copies, the advance, to vars, the mean and spread, the window's setup, the inflation
+   cycle_time(6) = read_mpi_timer(cycle_base) - cycle_start
+   if (output_timestamps) then
+      cycle_max = cycle_time
+      call all_reduce_min_max(cycle_time, cycle_max, 6)
+      write(msgstring, '(A,6F10.2)') 'CYCLE_TIMING min s ', cycle_time
+      call error_handler(E_MSG, 'filter:', msgstring, source)
+      write(msgstring, '(A,6F10.2)') 'CYCLE_TIMING max s ', cycle_max
+      call error_handler(E_MSG, 'filter:', msgstring, source)
+   endif
 
    call     trace_message('Before computing prior observation values')
    call timestamp_message('Before computing prior observation values')
@@ -1559,6 +1599,47 @@ endif
 end subroutine filter_set_window_time
 
 !-------------------------------------------------------------------------
+
+!-----------------------------------------------------------
+!> ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.2): the model advance without transposes. This task's var-complete
+!> copies (DART's round-robin elements: element i on task mod(i - 1, tasks)) go to the backend (state_update_hook_mod's
+!> advance), which exchanges each member's slice with that member's server directly: the analyses out, the priors
+!> back. The members' times then become the target, as advance_state's (one model time step).
+
+subroutine ailes_advance(ens_handle, ens_size, target_time)
+
+type(ensemble_type), intent(inout) :: ens_handle
+integer,             intent(in)    :: ens_size
+type(time_type),     intent(in)    :: target_time
+
+integer       :: i, days, seconds
+integer(i8)   :: j
+logical, save :: checked = .false.
+
+if (.not. checked) then
+   do j = 1, ens_handle%my_num_vars
+      if (ens_handle%my_vars(j) /= int(ens_handle%my_pe, i8) + 1_i8 + (j - 1_i8) * int(task_count(), i8)) &
+         call error_handler(E_ERR, 'ailes_advance', 'the advance hook needs DART''s round-robin elements', source)
+   end do
+   if (map_pe_to_task(ens_handle, ens_handle%my_pe) /= my_task_id()) &
+      call error_handler(E_ERR, 'ailes_advance', 'the advance hook needs pe and task numbers equal', source)
+   checked = .true.
+endif
+do i = 1, ens_handle%my_num_copies
+   if (ens_handle%my_copies(i) > ens_size) cycle
+   if (ens_handle%time(i) + get_model_time_step() /= target_time) &
+      call error_handler(E_ERR, 'ailes_advance', 'the advance hook advances one model time step', source)
+end do
+call get_time(target_time, seconds, days)
+call hook_advance(int(ens_size, c_int), int(ens_handle%my_num_vars, c_int64_t), int(ens_handle%num_copies, c_int), &
+   ens_handle%copies, int(days, c_int), int(seconds, c_int))
+do i = 1, ens_handle%my_num_copies
+   if (ens_handle%my_copies(i) <= ens_size) ens_handle%time(i) = target_time
+end do
+
+end subroutine ailes_advance
+
+!-----------------------------------------------------------
 
 subroutine filter_ensemble_inflate(ens_handle, inflate_copy, inflate, ENS_MEAN_COPY, &
                                    SPARE_PRIOR_SPREAD, ENS_SD_COPY)
