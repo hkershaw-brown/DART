@@ -41,6 +41,15 @@
 !>   get_obs       the current priors (probit space) of some of this task's observations, before their owner
 !>                 computes their increments;
 !>   update_batch  a batch's records (every task's, gathered): the state and observation-prior updates.
+!>
+!> An ensemble-variational centre (DATA_ASSIMILATION_PLAN.md §5.3.1; with batches, and dart_set_envar_hook):
+!>
+!>   envar         after obs_begin, every task: this task's observations in physical space (their prior
+!>                 ensembles before the probit transforms, values, error variances, locations, whether each is
+!>                 assimilated as obs_begin's ok, global indices), the default localization half-width (radians)
+!>                 and the height vertical normalization (get_dist's metres per radian; 0 without vertical
+!>                 localization). The backend computes its centre from the state's and the observations' priors;
+!>                 at finish it may recentre the analyses on it.
 
 module state_update_hook_mod
 
@@ -50,7 +59,8 @@ implicit none
 private
 
 public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook_update, hook_finish, &
-          dart_set_batch_hook, batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, hook_update_batch
+          dart_set_batch_hook, batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, hook_update_batch, &
+          dart_set_envar_hook, envar_hook_active, hook_envar
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -108,6 +118,15 @@ abstract interface
       integer(c_int), value      :: count, record_length
       real(c_double), intent(in) :: records(*)
    end subroutine update_batch_interface
+   subroutine envar_interface(n, copies, obs_value, err_var, lon, lat, vloc, which_vert, ok, obs_index, cutoff, &
+                              vert_norm) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value      :: n
+      real(c_double),     intent(in) :: copies(*), obs_value(*), err_var(*), lon(*), lat(*), vloc(*)
+      integer(c_int),     intent(in) :: which_vert(*), ok(*)
+      integer(c_int64_t), intent(in) :: obs_index(*)
+      real(c_double),     value      :: cutoff, vert_norm
+   end subroutine envar_interface
 end interface
 
 !> A batch record (update_batch): the observation's global index, whether it is assimilated (its probit
@@ -123,6 +142,7 @@ procedure(obs_begin_interface),    pointer :: hook_obs_begin    => null()
 procedure(schedule_interface),     pointer :: hook_schedule     => null()
 procedure(get_obs_interface),      pointer :: hook_get_obs      => null()
 procedure(update_batch_interface), pointer :: hook_update_batch => null()
+procedure(envar_interface),        pointer :: hook_envar        => null()
 
 contains
 
@@ -164,5 +184,19 @@ end subroutine dart_set_batch_hook
 logical function batch_hook_active()
 batch_hook_active = associated(hook_update_batch)
 end function batch_hook_active
+
+!> Register the backend's ensemble-variational centre (a null pointer unregisters it).
+subroutine dart_set_envar_hook(envar) bind(C, name='dart_set_envar_hook')
+type(c_funptr), value :: envar
+if (c_associated(envar)) then
+   call c_f_procpointer(envar, hook_envar)
+else
+   hook_envar => null()
+endif
+end subroutine dart_set_envar_hook
+
+logical function envar_hook_active()
+envar_hook_active = associated(hook_envar)
+end function envar_hook_active
 
 end module state_update_hook_mod
