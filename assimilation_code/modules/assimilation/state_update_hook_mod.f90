@@ -46,7 +46,8 @@
 !>
 !>   envar         after obs_begin, every task: this task's observations in physical space (their prior
 !>                 ensembles before the probit transforms, values, error variances, locations, whether each is
-!>                 assimilated as obs_begin's ok, global indices), the default localization half-width (radians)
+!>                 assimilated as obs_begin's ok, global indices, their probit distributions as qty_dist's with
+!>                 bounds: QCEFF's extended state), the default localization half-width (radians)
 !>                 and the height vertical normalization (get_dist's metres per radian; 0 without vertical
 !>                 localization). The backend computes its centre from the state's and the observations' priors;
 !>                 at finish it may recentre the analyses on it.
@@ -118,13 +119,14 @@ abstract interface
       integer(c_int), value      :: count, record_length
       real(c_double), intent(in) :: records(*)
    end subroutine update_batch_interface
-   subroutine envar_interface(n, copies, obs_value, err_var, lon, lat, vloc, which_vert, ok, obs_index, cutoff, &
-                              vert_norm) bind(C)
+   subroutine envar_interface(n, copies, obs_value, err_var, lon, lat, vloc, which_vert, ok, obs_index, dist, &
+                              lower, upper, cutoff, vert_norm) bind(C)
       import :: c_int, c_int64_t, c_double
       integer(c_int64_t), value      :: n
       real(c_double),     intent(in) :: copies(*), obs_value(*), err_var(*), lon(*), lat(*), vloc(*)
-      integer(c_int),     intent(in) :: which_vert(*), ok(*)
+      integer(c_int),     intent(in) :: which_vert(*), ok(*), dist(*)
       integer(c_int64_t), intent(in) :: obs_index(*)
+      real(c_double),     intent(in) :: lower(*), upper(*)
       real(c_double),     value      :: cutoff, vert_norm
    end subroutine envar_interface
 end interface
