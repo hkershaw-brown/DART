@@ -50,7 +50,8 @@ use         location_mod, only : location_type, get_close_type, query_location, 
 
 use state_update_hook_mod, only : state_update_hook_active, hook_begin, hook_update, hook_finish, &
                                   batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, &
-                                  hook_update_batch, BATCH_RECORD_HEAD, envar_hook_active, hook_envar
+                                  hook_update_batch, BATCH_RECORD_HEAD, envar_hook_active, hook_envar, &
+                                  batch_device_mode, hook_obs_all, hook_run_batches, OBS_ALL_HEAD
 use iso_c_binding,         only : c_int, c_int64_t, c_double
 
 use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,             &
@@ -107,7 +108,8 @@ private
 public :: filter_assim, &
           set_assim_tools_trace, &
           test_state_copies, &
-          update_ens_from_weights
+          update_ens_from_weights, &
+          obs_increment  ! ailes: les_da's check of its port (tools/dart/models/ailes/obs_increment_check.f90)
 
 ! Indicates if module initialization subroutine has been called yet
 logical :: module_initialized = .false.
@@ -452,6 +454,11 @@ real(c_double), allocatable :: batch_lon(:), batch_lat(:), batch_maxdist(:), bat
 real(c_double), allocatable :: batch_send(:), batch_recv(:), batch_obs_copies(:, :)
 real(c_double), allocatable :: batch_obs_lon(:), batch_obs_lat(:), batch_obs_vloc(:)
 real(r8)       :: batch_tasks(1), batch_ok
+! ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.1): every observation of the window for the backend's own batch loop
+! (state_update_hook_mod's obs_all, batch_device_mode 1 or 2): this task's physical priors before the probit
+! transforms, and the records sent and gathered.
+real(c_double), allocatable :: batch_obs_phys(:, :), all_send(:), all_recv(:)
+integer        :: all_length
 ! ailes: the backend's ensemble-variational centre (state_update_hook_mod's envar): this task's observations'
 ! physical-space priors, values and error variances, and the height vertical normalization.
 logical        :: hook_envar_on
@@ -659,6 +666,12 @@ endif
 ! Have gotten the mean and variance from original ensembles, can convert all my obs to probit
 ! CAN WE DO THE ADAPTIVE INFLATION ENTIRELY IN PROBIT SPACE TO MAKE IT DISTRIBUTION INDEPENDENT????
 ! WOULD NEED AN OBSERVATION ERROR VARIANCE IN PROBIT SPACE SOMEHOW. IS THAT POSSIBLE???
+
+! ailes (G6.1): the physical priors, for the backend's own increments (obs_all)
+if (hook_batches .and. batch_device_mode() > 0) then
+   allocate(batch_obs_phys(ens_size, max(my_num_obs, 1)))
+   if (my_num_obs > 0) batch_obs_phys(:, 1:my_num_obs) = obs_ens_handle%copies(1:ens_size, 1:my_num_obs)
+endif
 
 do i = 1, my_num_obs
    obs_qc = obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, i)
@@ -932,6 +945,67 @@ if (hook_batches) then
    allocate(batch_send(record_length * batch_largest), batch_recv(record_length * batch_largest), &
             batch_mine(batch_largest), batch_global(batch_largest), batch_priors(ens_size, batch_largest))
 endif
+if (hook_batches .and. batch_device_mode() > 0) then
+   ! ailes (G6.1): every observation of the window on every task (state_update_hook_mod's obs_all), for the
+   ! backend's own increments: what the batch loop's owner reads (DART QC, transform success, location, cutoff,
+   ! vertical normalization, original prior mean and variance, value, error variance, filter, distribution) and its
+   ! priors in probit and physical space.
+   all_length = OBS_ALL_HEAD + 2 * ens_size
+   allocate(all_send(all_length * max(my_num_obs, 1)), all_recv(max(all_length * obs_ens_handle%num_vars, 1_i8)))
+   all_send = 0.0_r8
+   do j = 1, my_num_obs
+      k = (j - 1) * all_length
+      call get_obs_from_key(obs_seq, keys(int(my_obs_indx(j))), observation)
+      call get_obs_def(observation, obs_def)
+      call get_obs_values(observation, obs, obs_val_index)
+      hook_obs = get_location(my_obs_loc(j))
+      all_send(k + 1) = real(my_obs_indx(j), r8)
+      if (nint(obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, j)) == 0) then
+         all_send(k + 2) = 1.0_r8
+         if (obs_probit_trans_ok(j)) all_send(k + 3) = 1.0_r8
+      endif
+      all_send(k + 4)  = real(batch_obs_ok(j), r8)
+      all_send(k + 5)  = hook_obs(1) * DEG2RAD
+      all_send(k + 6)  = hook_obs(2) * DEG2RAD
+      all_send(k + 7)  = hook_obs(3)
+      all_send(k + 8)  = query_location(my_obs_loc(j), 'WHICH_VERT')
+      if (my_obs_type(j) > 0) then
+         all_send(k + 9) = cutoff_list(my_obs_type(j))
+      else
+         all_send(k + 9) = cutoff
+      endif
+      all_send(k + 10) = hook_vertical_norm(my_obs_loc(j), my_obs_type(j))
+      all_send(k + 11) = obs_ens_handle%copies(OBS_PRIOR_MEAN_START, j)
+      all_send(k + 12) = obs_ens_handle%copies(OBS_PRIOR_VAR_START, j)
+      all_send(k + 13) = obs(1)
+      all_send(k + 14) = get_obs_def_error_variance(obs_def)
+      call obs_inc_info(my_obs_kind(j), filter_kind, bounded_below, bounded_above, lower_bound, upper_bound)
+      if (filter_kind == EAKF) all_send(k + 15) = 1.0_r8
+      if (filter_kind == BOUNDED_NORMAL_RHF) all_send(k + 15) = 2.0_r8
+      all_send(k + 16) = merge(2.0_r8, 0.0_r8, bounded_below) + merge(4.0_r8, 0.0_r8, bounded_above)
+      all_send(k + 17) = lower_bound
+      all_send(k + 18) = upper_bound
+      call probit_dist_info(my_obs_kind(j), .false., .false., dist_for_obs, bounded_below, bounded_above, &
+         lower_bound, upper_bound)
+      if (dist_for_obs == BOUNDED_NORMAL_RH_DISTRIBUTION) all_send(k + 19) = 1.0_r8
+      all_send(k + 19) = all_send(k + 19) + merge(2.0_r8, 0.0_r8, bounded_below) + merge(4.0_r8, 0.0_r8, bounded_above)
+      all_send(k + 20) = lower_bound
+      all_send(k + 21) = upper_bound
+      if (nint(all_send(k + 2)) == 1 .and. (nint(all_send(k + 15)) == 0 .or. &
+          (dist_for_obs /= NORMAL_DISTRIBUTION .and. dist_for_obs /= BOUNDED_NORMAL_RH_DISTRIBUTION))) &
+         call error_handler(E_ERR, 'filter_assim:', 'the batch loop on the device needs EAKF or bounded normal '// &
+            'RHF increments and normal or bounded normal rank histogram distributions', source)
+      all_send(k + OBS_ALL_HEAD + 1:k + OBS_ALL_HEAD + ens_size) = obs_ens_handle%copies(1:ens_size, j)
+      all_send(k + OBS_ALL_HEAD + ens_size + 1:k + all_length) = batch_obs_phys(:, j)
+   end do
+   batch_counts = 1
+   call all_gather_reals([real(my_num_obs, r8)], 1, all_recv, batch_counts)
+   batch_counts = all_length * nint(all_recv(1:task_count()))
+   call all_gather_reals(all_send, all_length * my_num_obs, all_recv, batch_counts)
+   call hook_obs_all(int(obs_ens_handle%num_vars, c_int64_t), int(all_length, c_int), all_recv)
+   deallocate(all_send, all_recv, batch_obs_phys)
+endif
+
 section_time(1) = read_mpi_timer(section_base)
 setup_time(4) = section_time(1) - setup_time(3)
 setup_time(3) = setup_time(3) - setup_time(2)
@@ -940,7 +1014,13 @@ setup_time(2) = setup_time(2) - setup_time(1)
 ! ailes: the observations in batches (state_update_hook_mod). Per batch, each owner computes its observations'
 ! increments from their current priors (on the backend) as the sequential loop does, every task gathers every
 ! owner's records, and the backend updates the state and the observation priors.
-BATCHES: do batch = 1, merge(num_batches, 0_c_int64_t, hook_batches)
+! ailes (G6.1): batch_device_mode 1 runs the whole loop on the backend instead.
+if (hook_batches .and. batch_device_mode() == 1) then
+   section_start = read_mpi_timer(section_base)
+   call hook_run_batches()
+   section_time(6) = section_time(6) + (read_mpi_timer(section_base) - section_start)
+endif
+BATCHES: do batch = 1, merge(num_batches, 0_c_int64_t, hook_batches .and. batch_device_mode() /= 1)
    section_start = read_mpi_timer(section_base)
    batch_first = 1
    if (batch > 1) batch_first = batch_end(batch - 1) + 1
