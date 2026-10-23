@@ -50,7 +50,7 @@ use         location_mod, only : location_type, get_close_type, query_location, 
 
 use state_update_hook_mod, only : state_update_hook_active, hook_begin, hook_update, hook_finish, &
                                   batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, &
-                                  hook_update_batch, BATCH_RECORD_HEAD
+                                  hook_update_batch, BATCH_RECORD_HEAD, envar_hook_active, hook_envar
 use iso_c_binding,         only : c_int, c_int64_t, c_double
 
 use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,             &
@@ -440,6 +440,12 @@ real(c_double), allocatable :: batch_lon(:), batch_lat(:), batch_maxdist(:), bat
 real(c_double), allocatable :: batch_send(:), batch_recv(:), batch_obs_copies(:, :)
 real(c_double), allocatable :: batch_obs_lon(:), batch_obs_lat(:), batch_obs_vloc(:)
 real(r8)       :: batch_tasks(1), batch_ok
+! ailes: the backend's ensemble-variational centre (state_update_hook_mod's envar): this task's observations'
+! physical-space priors, values and error variances, and the height vertical normalization.
+logical        :: hook_envar_on
+real(c_double), allocatable :: envar_copies(:, :), envar_value(:), envar_err_var(:)
+real(c_double) :: envar_vert_norm
+type(location_type) :: envar_unit, envar_zero
 integer(i8)    :: section_total(4)
 
 ! Storage for normal probit conversion, keeps prior mean and sd for all state ensemble members
@@ -472,6 +478,7 @@ hooked = state_update_hook_active()
 hook_compare = hooked .and. compare_state_update_hook
 hook_transforms = hooked .and. .not. hook_compare
 hook_batches = hook_transforms .and. batch_observations .and. batch_hook_active()
+hook_envar_on = hook_batches .and. envar_hook_active()
 num_batches = 0
 allocate(state_updated(ens_handle%my_num_vars), &
          state_prior(ens_size, merge(0, ens_handle%my_num_vars, hook_transforms)))
@@ -608,6 +615,12 @@ if(local_ss_inflate) then
          call compute_copy_mean_var(obs_ens_handle, grp_beg(group), grp_end(group), &
            obs_mean_index, obs_var_index)
    end do
+endif
+
+! ailes: the backend's ensemble-variational centre needs the observations' priors in physical space
+if (hook_envar_on) then
+   allocate(envar_copies(ens_size, max(my_num_obs, 1)))
+   if (my_num_obs > 0) envar_copies(:, 1:my_num_obs) = obs_ens_handle%copies(1:ens_size, 1:my_num_obs)
 endif
 
 ! Have gotten the mean and variance from original ensembles, can convert all my obs to probit
@@ -765,6 +778,33 @@ if (hook_batches) then
    batch_obs_copies = obs_ens_handle%copies(1:ens_size, :)
    call hook_obs_begin(int(my_num_obs, c_int64_t), batch_obs_copies, batch_obs_lon, batch_obs_lat, &
       batch_obs_vloc, batch_obs_which, batch_obs_ok, my_obs_indx)
+   if (hook_envar_on) then
+      ! The ensemble-variational centre (state_update_hook_mod's envar), from the priors: this task's
+      ! observations' values and error variances, and the height vertical normalization (metres per radian, from
+      ! a copy of the first observation's location; 0 without vertical localization).
+      allocate(envar_value(max(my_num_obs, 1)), envar_err_var(max(my_num_obs, 1)))
+      do j = 1, my_num_obs
+         call get_obs_from_key(obs_seq, keys(int(my_obs_indx(j))), observation)
+         call get_obs_def(observation, obs_def)
+         envar_err_var(j) = get_obs_def_error_variance(obs_def)
+         call get_obs_values(observation, obs, obs_val_index)
+         envar_value(j) = obs(1)
+      end do
+      envar_vert_norm = 0.0_r8
+      if (vertical_localization_on() .and. obs_ens_handle%num_vars > 0) then
+         call get_obs_from_key(obs_seq, keys(1), observation)
+         call get_obs_def(observation, obs_def)
+         envar_unit = get_obs_def_location(obs_def)
+         envar_zero = envar_unit
+         call set_vertical(envar_unit, 1.0_r8, VERTISHEIGHT)
+         call set_vertical(envar_zero, 0.0_r8, VERTISHEIGHT)
+         if (get_dist(envar_unit, envar_zero) > 0.0_r8) envar_vert_norm = 1.0_r8 / get_dist(envar_unit, envar_zero)
+      endif
+      call hook_envar(int(my_num_obs, c_int64_t), envar_copies, envar_value, envar_err_var, batch_obs_lon, &
+         batch_obs_lat, batch_obs_vloc, batch_obs_which, batch_obs_ok, my_obs_indx, real(cutoff, c_double), &
+         envar_vert_norm)
+      deallocate(envar_copies, envar_value, envar_err_var)
+   endif
    deallocate(batch_obs_copies, batch_obs_lon, batch_obs_lat, batch_obs_vloc, batch_obs_which)
 
    ! Every observation's horizontal location and largest distance (from the sequence every task holds), and
