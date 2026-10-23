@@ -25,6 +25,11 @@
 !   min_levels        fewer valid levels than this fail (istatus 2)
 !   dump_limit        each task writes the CRTM inputs and results of its first dump_limit columns (every
 !                     member) to crtm_columns_<task>.txt, for tools/dart/crtm/crtm_columns.f90's bitwise check
+!
+! The members' forward operators (DATA_ASSIMILATION_PLAN.md §4.3.1 P1, les_da's member_fo) build their own columns
+! (the same levels) and call ailes_crtm_tb, which shares the columns-to-CRTM code (columns_to_tb); DART's tasks
+! give them each observation's metadata (ailes_abi_metadata). The member servers are not DART tasks: they read
+! obs_def_crtm_nml themselves, and report failures on standard error.
 
 ! BEGIN DART PREPROCESS TYPE DEFINITIONS
 ! GOES_16_ABI_TB, QTY_BRIGHTNESS_TEMPERATURE
@@ -68,6 +73,7 @@ use         obs_kind_mod, only : QTY_PRESSURE, QTY_TEMPERATURE, QTY_VAPOR_MIXING
                                  QTY_2M_TEMPERATURE, GOES_16_ABI_TB, GOES_18_ABI_TB, GOES_19_ABI_TB
 use ensemble_manager_mod, only : ensemble_type
 use    mpi_utilities_mod, only : my_task_id
+use        iso_c_binding, only : c_int, c_double
 
 use CRTM_Module, only : fp, CRTM_SUCCESS => SUCCESS, CRTM_ChannelInfo_type, CRTM_Atmosphere_type, &
                         CRTM_Surface_type, CRTM_Geometry_type, CRTM_RTSolution_type, CRTM_Init, CRTM_Forward, &
@@ -78,7 +84,8 @@ use CRTM_Module, only : fp, CRTM_SUCCESS => SUCCESS, CRTM_ChannelInfo_type, CRTM
 implicit none
 private
 
-public :: get_expected_abi_tb, read_abi_tb, write_abi_tb, interactive_abi_tb, set_abi_tb, get_abi_tb
+public :: get_expected_abi_tb, read_abi_tb, write_abi_tb, interactive_abi_tb, set_abi_tb, get_abi_tb, &
+          ailes_abi_metadata, ailes_crtm_tb, ailes_crtm_max_levels
 
 character(len=*), parameter :: source = 'obs_def_crtm_mod.f90'
 
@@ -105,6 +112,7 @@ integer :: n_sensors = 0
 type(CRTM_ChannelInfo_type), allocatable :: channel_info(:)
 integer :: dumped = 0, dump_unit = 0
 logical :: dump_open = .false.  ! newunit's numbers are negative: the open file needs its own flag
+logical :: member_failed = .false.  ! the member servers' namelist or CRTM_Init failed
 
 ! Geostationary geometry (km): Earth's radius and the satellite's height, for the scan angle.
 real(r8), parameter :: EARTH_RADIUS = 6371.0_r8, GEO_HEIGHT = 35786.0_r8
@@ -313,15 +321,11 @@ integer,             intent(in)  :: key, obs_type
 real(r8),            intent(out) :: val(ens_size)
 integer,             intent(out) :: istatus(ens_size)
 
-real(r8) :: loc(3), p(ens_size), t(ens_size), q(ens_size)
+real(r8) :: loc(3), p(ens_size), t(ens_size), q(ens_size), angles(4, ens_size)
 real(r8), allocatable :: pc(:, :), tc(:, :), qc(:, :)
-real(r8) :: psfc(ens_size), t2(ens_size), scan
-integer  :: k, n, m, j, isensor, status, st(ens_size), st2(ens_size)
+real(r8) :: psfc(ens_size), t2(ens_size)
+integer  :: k, n, m, isensor, st(ens_size), st2(ens_size), nlev(ens_size)
 type(location_type) :: level_loc
-type(CRTM_Atmosphere_type)  :: atm(ens_size)
-type(CRTM_Surface_type)     :: sfc(ens_size)
-type(CRTM_Geometry_type)    :: geometry(ens_size)
-type(CRTM_RTSolution_type)  :: rts(1, ens_size)
 
 if (.not. crtm_initialized) call initialize_crtm()
 call check_key(key, 'get_expected_abi_tb')
@@ -332,7 +336,7 @@ if (isensor == 0) return
 
 ! The column, bottom up: the levels where every member has pressure, temperature and water vapour.
 loc = get_location(location)
-allocate(pc(ens_size, max_levels), tc(ens_size, max_levels), qc(ens_size, max_levels))
+allocate(pc(max_levels, ens_size), tc(max_levels, ens_size), qc(max_levels, ens_size))
 n = 0
 do k = 1, max_levels
    level_loc = set_location(loc(1), loc(2), real(k, r8), VERTISLEVEL)
@@ -344,9 +348,9 @@ do k = 1, max_levels
       cycle            ! below the terrain
    endif
    n = n + 1
-   pc(:, n) = p
-   tc(:, n) = t
-   qc(:, n) = q
+   pc(n, :) = p
+   tc(n, :) = t
+   qc(n, :) = q
 end do
 istatus(:) = 2
 if (n < min_levels) return
@@ -358,21 +362,76 @@ call interpolate(state_handle, ens_size, level_loc, QTY_2M_TEMPERATURE, t2, st2)
 istatus(:) = 3
 if (any(st /= 0) .or. any(st2 /= 0)) return
 
-! CRTM's profiles, top down (hPa, K, g/kg, ppmv), and their surfaces and geometry.
-call CRTM_Atmosphere_Create(atm, n, 2, 0, 0)
-istatus(:) = 4
-if (any(.not. CRTM_Atmosphere_Associated(atm))) return
-scan = asin(EARTH_RADIUS / (EARTH_RADIUS + GEO_HEIGHT) * sin(abi(key)%sat_zenith * deg2rad)) / deg2rad
+nlev(:) = n
 do m = 1, ens_size
+   angles(:, m) = (/ abi(key)%sat_zenith, abi(key)%sat_azimuth, abi(key)%sun_zenith, abi(key)%sun_azimuth /)
+end do
+call columns_to_tb(ens_size, nlev, pc, tc, qc, psfc, t2, isensor, abi(key)%channel, angles, val, istatus, key)
+
+end subroutine get_expected_abi_tb
+
+!-----------------------------------------------------------------------
+
+! Brightness temperatures (K) for one channel of sensor isensor of nprof columns, bottom up (pc, tc, qc: Pa, K,
+! kg/kg by level and column; column i has nlev(i) levels), with the surface pressure (Pa), the 2 m temperature (K)
+! and each column's angles (satellite zenith and azimuth, sun zenith and azimuth, degrees): one CRTM call, then the
+! columns one at a time if it fails. status(i): 0, 2 fewer than min_levels levels, 4 CRTM failed. key > 0 (DART's
+! operator, every column the observation's): the column dump.
+subroutine columns_to_tb(nprof, nlev, pc, tc, qc, psfc, t2, isensor, channel, angles, tb, status, key)
+
+integer,  intent(in)  :: nprof, nlev(nprof), isensor, channel, key
+real(r8), intent(in)  :: pc(:, :), tc(:, :), qc(:, :), psfc(nprof), t2(nprof), angles(4, nprof)
+real(r8), intent(out) :: tb(nprof)
+integer,  intent(out) :: status(nprof)
+
+integer, allocatable :: good(:)
+integer :: i
+logical :: ok
+
+tb(:) = MISSING_R8
+status(:) = 2
+good = pack((/ (i, i = 1, nprof) /), nlev >= min_levels)
+if (size(good) == 0) return
+status(good) = 4
+if (crtm_profiles(good)) return
+if (size(good) == 1) return
+do i = 1, size(good)
+   ok = crtm_profiles(good(i:i))
+end do
+
+contains
+
+! CRTM for the columns idx; true when it succeeded (their tb and status set).
+logical function crtm_profiles(idx)
+
+integer, intent(in) :: idx(:)
+
+type(CRTM_Atmosphere_type) :: atm(size(idx))
+type(CRTM_Surface_type)    :: sfc(size(idx))
+type(CRTM_Geometry_type)   :: geometry(size(idx))
+type(CRTM_RTSolution_type) :: rts(1, size(idx))
+real(r8) :: scan(size(idx)), val(size(idx))
+integer  :: m, i, j, k, n, crtm_status
+
+crtm_profiles = .false.
+! CRTM's profiles, top down (hPa, K, g/kg, ppmv), and their surfaces and geometry.
+call CRTM_Atmosphere_Create(atm, nlev(idx), 2, 0, 0)
+if (any(.not. CRTM_Atmosphere_Associated(atm))) then
+   call CRTM_Atmosphere_Destroy(atm)
+   return
+endif
+do m = 1, size(idx)
+   i = idx(m)
+   n = nlev(i)
    atm(m)%Climatology = US_STANDARD_ATMOSPHERE
    atm(m)%Absorber_Id(1:2) = (/ H2O_ID, O3_ID /)
    atm(m)%Absorber_Units(1:2) = (/ MASS_MIXING_RATIO_UNITS, VOLUME_MIXING_RATIO_UNITS /)
    do j = 1, n
       k = n + 1 - j
-      atm(m)%Pressure(j)      = real(pc(m, k) / 100.0_r8, fp)
-      atm(m)%Temperature(j)   = real(tc(m, k), fp)
-      atm(m)%Absorber(j, 1)   = real(max(qc(m, k), 0.0_r8) * 1000.0_r8, fp)
-      atm(m)%Absorber(j, 2)   = real(ozone(pc(m, k) / 100.0_r8), fp)
+      atm(m)%Pressure(j)      = real(pc(k, i) / 100.0_r8, fp)
+      atm(m)%Temperature(j)   = real(tc(k, i), fp)
+      atm(m)%Absorber(j, 1)   = real(max(qc(k, i), 0.0_r8) * 1000.0_r8, fp)
+      atm(m)%Absorber(j, 2)   = real(ozone(pc(k, i) / 100.0_r8), fp)
    end do
    do j = 1, n - 1
       atm(m)%Level_Pressure(j) = sqrt(atm(m)%Pressure(j) * atm(m)%Pressure(j + 1))
@@ -381,34 +440,152 @@ do m = 1, ens_size
       atm(m)%Level_Pressure(0) = atm(m)%Pressure(1)**2 / atm(m)%Level_Pressure(1)
       atm(m)%Level_Pressure(n) = atm(m)%Pressure(n)**2 / atm(m)%Level_Pressure(n - 1)
    endif
-   if (psfc(m) / 100.0_r8 > atm(m)%Pressure(n)) atm(m)%Level_Pressure(n) = real(psfc(m) / 100.0_r8, fp)
+   if (psfc(i) / 100.0_r8 > atm(m)%Pressure(n)) atm(m)%Level_Pressure(n) = real(psfc(i) / 100.0_r8, fp)
    sfc(m)%Land_Coverage    = 1.0_fp
    sfc(m)%Land_Type        = land_type
-   sfc(m)%Land_Temperature = real(t2(m), fp)
+   sfc(m)%Land_Temperature = real(t2(i), fp)
+   scan(m) = asin(EARTH_RADIUS / (EARTH_RADIUS + GEO_HEIGHT) * sin(angles(1, i) * deg2rad)) / deg2rad
+   if (angles(3, i) /= MISSING_R8 .and. angles(4, i) /= MISSING_R8) then
+      call CRTM_Geometry_SetValue(geometry(m), Sensor_Zenith_Angle = real(angles(1, i), fp), &
+                                  Sensor_Azimuth_Angle = real(angles(2, i), fp), &
+                                  Sensor_Scan_Angle = real(scan(m), fp), &
+                                  Source_Zenith_Angle = real(angles(3, i), fp), &
+                                  Source_Azimuth_Angle = real(angles(4, i), fp))
+   else
+      call CRTM_Geometry_SetValue(geometry(m), Sensor_Zenith_Angle = real(angles(1, i), fp), &
+                                  Sensor_Azimuth_Angle = real(angles(2, i), fp), &
+                                  Sensor_Scan_Angle = real(scan(m), fp))
+   endif
 end do
-if (abi(key)%sun_zenith /= MISSING_R8 .and. abi(key)%sun_azimuth /= MISSING_R8) then
-   call CRTM_Geometry_SetValue(geometry, Sensor_Zenith_Angle = real(abi(key)%sat_zenith, fp), &
-                               Sensor_Azimuth_Angle = real(abi(key)%sat_azimuth, fp), &
-                               Sensor_Scan_Angle = real(scan, fp), &
-                               Source_Zenith_Angle = real(abi(key)%sun_zenith, fp), &
-                               Source_Azimuth_Angle = real(abi(key)%sun_azimuth, fp))
-else
-   call CRTM_Geometry_SetValue(geometry, Sensor_Zenith_Angle = real(abi(key)%sat_zenith, fp), &
-                               Sensor_Azimuth_Angle = real(abi(key)%sat_azimuth, fp), &
-                               Sensor_Scan_Angle = real(scan, fp))
-endif
-status = CRTM_ChannelInfo_Subset(channel_info(isensor), Channel_Subset = (/ abi(key)%channel /))
-if (status == CRTM_SUCCESS) status = CRTM_Forward(atm, sfc, geometry, channel_info(isensor:isensor), rts)
-if (status == CRTM_SUCCESS) then
-   do m = 1, ens_size
+crtm_status = CRTM_ChannelInfo_Subset(channel_info(isensor), Channel_Subset = (/ channel /))
+if (crtm_status == CRTM_SUCCESS) crtm_status = CRTM_Forward(atm, sfc, geometry, channel_info(isensor:isensor), rts)
+if (crtm_status == CRTM_SUCCESS) then
+   do m = 1, size(idx)
       val(m) = real(rts(1, m)%Brightness_Temperature, r8)
+      tb(idx(m)) = val(m)
+      status(idx(m)) = 0
    end do
-   istatus(:) = 0
-   if (dumped < dump_limit) call dump_column(key, isensor, atm, sfc, scan, val)
+   crtm_profiles = .true.
+   if (key > 0 .and. size(idx) == nprof .and. dumped < dump_limit) &
+      call dump_column(key, isensor, atm, sfc, scan(1), val)
 endif
 call CRTM_Atmosphere_Destroy(atm)
 
-end subroutine get_expected_abi_tb
+end function crtm_profiles
+
+end subroutine columns_to_tb
+
+!-----------------------------------------------------------------------
+
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): an observation's channel and angles (satellite zenith and azimuth,
+!> sun zenith and azimuth, degrees), for the members' operators. On DART's tasks.
+subroutine ailes_abi_metadata(key, channel, angles) bind(C, name='ailes_abi_metadata')
+
+integer(c_int), value       :: key
+integer(c_int), intent(out) :: channel
+real(c_double), intent(out) :: angles(4)
+
+call check_key(key, 'ailes_abi_metadata')
+channel = abi(key)%channel
+angles  = (/ abi(key)%sat_zenith, abi(key)%sat_azimuth, abi(key)%sun_zenith, abi(key)%sun_azimuth /)
+
+end subroutine ailes_abi_metadata
+
+!-----------------------------------------------------------------------
+
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): the members' operator: brightness temperatures (K) of nprof columns
+!> for one channel of an observation type, by columns_to_tb (DART's operator's code). Columns bottom up (p, t, q:
+!> Pa, K, kg/kg, maxlev by nprof; column i has nlev(i) levels, 0 where the member's column failed); angles as
+!> ailes_abi_metadata's. status(i): 0, 1 no sensor (or the namelist or CRTM_Init failed), 2 too few levels, 4 CRTM
+!> failed. On the member servers.
+subroutine ailes_crtm_tb(nprof, maxlev, nlev, p, t, q, psfc, t2, obs_type, channel, angles, tb, status) &
+   bind(C, name='ailes_crtm_tb')
+
+integer(c_int), value       :: nprof, maxlev, obs_type, channel
+integer(c_int), intent(in)  :: nlev(nprof)
+real(c_double), intent(in)  :: p(maxlev, nprof), t(maxlev, nprof), q(maxlev, nprof), psfc(nprof), t2(nprof)
+real(c_double), intent(in)  :: angles(4, nprof)
+real(c_double), intent(out) :: tb(nprof)
+integer(c_int), intent(out) :: status(nprof)
+
+integer :: isensor, st(nprof)
+real(r8) :: val(nprof)
+
+tb(:) = MISSING_R8
+status(:) = 1
+if (.not. member_crtm()) return
+isensor = sensor_index(obs_type)
+if (isensor == 0) return
+call columns_to_tb(nprof, int(nlev), p, t, q, psfc, t2, isensor, channel, angles, val, st, 0)
+tb = val
+status = st
+
+end subroutine ailes_crtm_tb
+
+!-----------------------------------------------------------------------
+
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): obs_def_crtm_nml's max_levels, for the members' columns; 0 when the
+!> namelist or CRTM_Init failed. On the member servers.
+integer(c_int) function ailes_crtm_max_levels() bind(C, name='ailes_crtm_max_levels')
+
+ailes_crtm_max_levels = 0
+if (member_crtm()) ailes_crtm_max_levels = max_levels
+
+end function ailes_crtm_max_levels
+
+!-----------------------------------------------------------------------
+
+! The member servers' CRTM: obs_def_crtm_nml from input.nml (the servers are not DART tasks: no DART utilities),
+! then CRTM_Init. False when either fails (reported once on standard error).
+logical function member_crtm()
+
+character(len=256) :: line
+integer :: iunit, io, crtm_status
+
+member_crtm = crtm_initialized
+if (crtm_initialized .or. member_failed) return
+member_failed = .true.
+if (.not. module_initialized) then
+   open(newunit = iunit, file = 'input.nml', status = 'old', action = 'read', iostat = io)
+   if (io /= 0) then
+      write(0, '(A)') 'obs_def_crtm_mod: member operators: no input.nml'
+      return
+   endif
+   do  ! position at the group, as DART's find_namelist_in_file
+      read(iunit, '(A)', iostat = io) line
+      if (io /= 0) exit
+      if (index(adjustl(line), '&obs_def_crtm_nml') == 1) exit
+   end do
+   if (io == 0) then
+      backspace(iunit)
+      read(iunit, nml = obs_def_crtm_nml, iostat = io)
+   endif
+   close(iunit)
+   if (io /= 0) then
+      write(0, '(A,I0)') 'obs_def_crtm_mod: member operators: reading obs_def_crtm_nml failed, iostat ', io
+      return
+   endif
+   module_initialized = .true.
+   n_sensors = count(len_trim(sensor_ids) > 0)
+   allocate(abi(1000))
+endif
+if (n_sensors == 0) then
+   write(0, '(A)') 'obs_def_crtm_mod: member operators: obs_def_crtm_nml lists no sensor_ids'
+   return
+endif
+allocate(channel_info(n_sensors))
+crtm_status = CRTM_Init(sensor_ids(1:n_sensors), channel_info, File_Path = trim(coefficient_path), &
+                        Load_CloudCoeff = .false., Load_AerosolCoeff = .false., Quiet = .true.)
+if (crtm_status /= CRTM_SUCCESS) then
+   write(0, '(A)') 'obs_def_crtm_mod: member operators: CRTM_Init failed with coefficients in '// &
+                   trim(coefficient_path)
+   return
+endif
+crtm_initialized = .true.
+member_failed = .false.
+member_crtm = .true.
+
+end function member_crtm
 
 !-----------------------------------------------------------------------
 

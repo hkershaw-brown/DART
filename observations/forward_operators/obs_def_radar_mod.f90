@@ -119,6 +119,7 @@ use     obs_kind_mod, only : QTY_U_WIND_COMPONENT, QTY_V_WIND_COMPONENT, &
 
 use ensemble_manager_mod,  only : ensemble_type
 use obs_def_utilities_mod, only : track_status
+use iso_c_binding,         only : c_int, c_double
 
 implicit none
 private
@@ -126,7 +127,7 @@ private
 public :: read_radar_ref, get_expected_radar_ref,                          &
           read_radial_vel, write_radial_vel, interactive_radial_vel,       &
           get_expected_radial_vel, get_obs_def_radial_vel, set_radial_vel, &
-          get_expected_fall_velocity
+          get_expected_fall_velocity, ailes_radar_floor
 
 ! version controlled file description for error handling, do not edit
 character(len=256), parameter :: source   = &
@@ -1201,6 +1202,21 @@ endif
 
 
 end subroutine get_expected_radar_ref
+
+!----------------------------------------------------------------------
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): the forward operator's reflectivity floor (namelist
+!> obs_def_radar_mod_nml), for the members' operators (les_da's member_fo).
+
+subroutine ailes_radar_floor(apply, limit, lowest) bind(C, name='ailes_radar_floor')
+integer(c_int), intent(out) :: apply
+real(c_double), intent(out) :: limit, lowest
+
+if ( .not. module_initialized ) call initialize_module
+apply  = merge(1_c_int, 0_c_int, apply_ref_limit_to_fwd_op)
+limit  = reflectivity_limit_fwd_op
+lowest = lowest_reflectivity_fwd_op
+
+end subroutine ailes_radar_floor
 
 !----------------------------------------------------------------------
 !----------------------------------------------------------------------

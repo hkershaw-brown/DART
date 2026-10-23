@@ -53,6 +53,19 @@
 !>                 and the height vertical normalization (get_dist's metres per radian; 0 without vertical
 !>                 localization). The backend computes its centre from the state's and the observations' priors;
 !>                 at finish it may recentre the analyses on it.
+!>
+!> Forward operators by the members (DATA_ASSIMILATION_PLAN.md §4.3.1 P1; dart_set_fo_hook): for the types of
+!> obs_kind_nml's use_precomputed_FOs_these_obs_types, at each prior evaluation (forward_operator_mod)
+!>
+!>   fo_window     every task, before its operators: its observations of those types as records (sequence key,
+!>                 operator code, longitude and latitude in degrees, vertical, which_vert, type index, obs_def key,
+!>                 then 5 values the backend fills), which the backend has the members evaluate on their priors;
+!>   fo_get        per observation: the members' values (for DART's copy indices) and statuses (0 good);
+!>   fo_compare    mode 2: DART's own values and the members' for one observation (the backend's comparison);
+!>   fo_done       every task, after its operators.
+!>
+!> mode 1: the members' values replace DART's operators for the prior; 2: DART computes and keeps its own (the
+!> P1 gate). Posterior operators are DART's own.
 
 module state_update_hook_mod
 
@@ -63,7 +76,8 @@ private
 
 public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook_update, hook_finish, &
           dart_set_batch_hook, batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, hook_update_batch, &
-          dart_set_envar_hook, envar_hook_active, hook_envar
+          dart_set_envar_hook, envar_hook_active, hook_envar, &
+          dart_set_fo_hook, fo_hook_mode, hook_fo_window, hook_fo_get, hook_fo_compare, hook_fo_done
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -131,6 +145,26 @@ abstract interface
       real(c_double),     intent(in) :: lower(*), upper(*)
       real(c_double),     value      :: cutoff, vert_norm
    end subroutine envar_interface
+   subroutine fo_window_interface(n, records) bind(C)
+      import :: c_int, c_double
+      integer(c_int), value      :: n
+      real(c_double), intent(in) :: records(*)
+   end subroutine fo_window_interface
+   subroutine fo_get_interface(key, ens_size, copies, values, status) bind(C)
+      import :: c_int, c_double
+      integer(c_int), value       :: key, ens_size
+      integer(c_int), intent(in)  :: copies(*)
+      real(c_double), intent(out) :: values(*)
+      integer(c_int), intent(out) :: status(*)
+   end subroutine fo_get_interface
+   subroutine fo_compare_interface(obs_type, ens_size, own, own_status, members, member_status) bind(C)
+      import :: c_int, c_double
+      integer(c_int), value      :: obs_type, ens_size
+      real(c_double), intent(in) :: own(*), members(*)
+      integer(c_int), intent(in) :: own_status(*), member_status(*)
+   end subroutine fo_compare_interface
+   subroutine fo_done_interface() bind(C)
+   end subroutine fo_done_interface
 end interface
 
 !> A batch record (update_batch): the observation's global index, whether it is assimilated (its probit
@@ -147,6 +181,11 @@ procedure(schedule_interface),     pointer :: hook_schedule     => null()
 procedure(get_obs_interface),      pointer :: hook_get_obs      => null()
 procedure(update_batch_interface), pointer :: hook_update_batch => null()
 procedure(envar_interface),        pointer :: hook_envar        => null()
+procedure(fo_window_interface),    pointer :: hook_fo_window    => null()
+procedure(fo_get_interface),       pointer :: hook_fo_get       => null()
+procedure(fo_compare_interface),   pointer :: hook_fo_compare   => null()
+procedure(fo_done_interface),      pointer :: hook_fo_done      => null()
+integer :: fo_mode = 0
 
 contains
 
@@ -202,5 +241,30 @@ end subroutine dart_set_envar_hook
 logical function envar_hook_active()
 envar_hook_active = associated(hook_envar)
 end function envar_hook_active
+
+!> Register the members' forward operators (null pointers or mode 0 unregister them).
+subroutine dart_set_fo_hook(window, get, compare, done, mode) bind(C, name='dart_set_fo_hook')
+type(c_funptr), value :: window, get, compare, done
+integer(c_int), value :: mode
+if (c_associated(window) .and. c_associated(get) .and. c_associated(compare) .and. c_associated(done) .and. &
+    mode > 0) then
+   call c_f_procpointer(window,  hook_fo_window)
+   call c_f_procpointer(get,     hook_fo_get)
+   call c_f_procpointer(compare, hook_fo_compare)
+   call c_f_procpointer(done,    hook_fo_done)
+   fo_mode = mode
+else
+   hook_fo_window  => null()
+   hook_fo_get     => null()
+   hook_fo_compare => null()
+   hook_fo_done    => null()
+   fo_mode = 0
+endif
+end subroutine dart_set_fo_hook
+
+!> 0 without the members' forward operators, 1 with them, 2 comparing them with DART's own.
+integer function fo_hook_mode()
+fo_hook_mode = fo_mode
+end function fo_hook_mode
 
 end module state_update_hook_mod
