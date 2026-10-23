@@ -103,7 +103,8 @@ logical :: module_initialized = .false.
 logical :: crtm_initialized = .false.
 integer :: n_sensors = 0
 type(CRTM_ChannelInfo_type), allocatable :: channel_info(:)
-integer :: dumped = 0, dump_unit = -1
+integer :: dumped = 0, dump_unit = 0
+logical :: dump_open = .false.  ! newunit's numbers are negative: the open file needs its own flag
 
 ! Geostationary geometry (km): Earth's radius and the satellite's height, for the scan angle.
 real(r8), parameter :: EARTH_RADIUS = 6371.0_r8, GEO_HEIGHT = 35786.0_r8
@@ -445,9 +446,10 @@ real(r8),                   intent(in) :: scan, val(:)
 character(len=64) :: name
 integer :: m, j
 
-if (dump_unit < 0) then
+if (.not. dump_open) then
    write(name, '(A,I5.5,A)') 'crtm_columns_', my_task_id(), '.txt'
    open(newunit = dump_unit, file = name, status = 'replace', action = 'write')
+   dump_open = .true.
 endif
 dumped = dumped + 1
 do m = 1, size(atm)
