@@ -25,9 +25,22 @@ use obs_sequence_mod,      only : init_obs, destroy_obs, obs_sequence_type, &
 
 use obs_def_mod,           only : obs_def_type, get_obs_def_error_variance, &
                                   get_expected_obs_from_def_distrib_state,  &
-                                  get_obs_def_type_of_obs 
+                                  get_obs_def_type_of_obs, get_obs_def_location, get_obs_def_key
 
-use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_type_of_obs
+use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_type_of_obs, &
+                                  use_ext_prior_this_type_of_obs, get_quantity_for_type_of_obs, &
+                                  get_name_for_type_of_obs, &
+                                  QTY_U_WIND_COMPONENT, QTY_V_WIND_COMPONENT, QTY_VERTICAL_VELOCITY, &
+                                  QTY_TEMPERATURE, QTY_SPECIFIC_HUMIDITY, QTY_VAPOR_MIXING_RATIO, &
+                                  QTY_POTENTIAL_TEMPERATURE, QTY_PRESSURE, QTY_SURFACE_PRESSURE, &
+                                  QTY_2M_TEMPERATURE, QTY_2M_VAPOR_MIXING_RATIO, QTY_2M_SPECIFIC_HUMIDITY, &
+                                  QTY_10M_U_WIND_COMPONENT, QTY_10M_V_WIND_COMPONENT, QTY_SURFACE_ELEVATION, &
+                                  QTY_RADAR_REFLECTIVITY, QTY_BRIGHTNESS_TEMPERATURE
+
+use location_mod,          only : location_type, get_location, query_location
+
+use state_update_hook_mod, only : fo_hook_mode, hook_fo_window, hook_fo_done
+use iso_c_binding,         only : c_int, c_double
 
 use ensemble_manager_mod,  only : ensemble_type, compute_copy_mean_var, &
                                   get_my_num_copies, copies_in_window,  &
@@ -131,6 +144,9 @@ call create_state_window(ens_handle, obs_fwd_op_ens_handle, qc_ens_handle)
 ens_size = ens_handle%num_copies - ens_handle%num_extras
 
 if(get_allow_transpose(ens_handle)) then ! giant if for transpose or distributed forward op
+
+   if (isprior .and. fo_hook_mode() > 0) call error_handler(E_ERR, 'get_obs_ens_distrib_state', &
+      'the members'' forward operators (state_update_hook_mod''s fo hook) need distributed forward operators', source)
 
    my_copy_indices(:) = ens_handle%my_copies(1:num_copies_to_calc) ! var-complete forward operators
 
@@ -237,6 +253,10 @@ else ! distributed state
    enddo
 
    ! Loop through all my observations in the set
+   ! ailes: the members' forward operators (state_update_hook_mod's fo hook): this task's observations of the
+   ! precomputed types go to the backend, which has every member evaluate them, before the loop.
+   if (isprior .and. fo_hook_mode() > 0) call member_operators_window(seq, keys, obs_fwd_op_ens_handle)
+
    MY_OBSERVATIONS: do j = 1,  obs_fwd_op_ens_handle%my_num_vars
 
    ! convert the local obs number to global obs number
@@ -296,6 +316,7 @@ else ! distributed state
                                istatus, expected_obs, thiskey(1))
 
    end do MY_OBSERVATIONS
+   if (isprior .and. fo_hook_mode() > 0) call hook_fo_done()
 
 endif
 
@@ -532,5 +553,82 @@ enddo
 end subroutine check_forward_operator_istatus
 
 !------------------------------------------------------------------------------
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): this task's observations of obs_kind_nml's precomputed types as the
+!> fo hook's records (state_update_hook_mod), sent to the backend: sequence key, operator code (by the type's
+!> quantity, as les_da's member_fo.hpp), longitude and latitude (degrees), vertical, which_vert, type index, obs_def
+!> key, and 5 zeros the backend fills (the reflectivity floor, the ABI metadata). Every task, collectively.
+
+subroutine member_operators_window(seq, keys, obs_fwd_op_ens_handle)
+
+type(obs_sequence_type), intent(in) :: seq
+integer,                 intent(in) :: keys(:)
+type(ensemble_type),     intent(in) :: obs_fwd_op_ens_handle
+
+real(c_double), allocatable :: records(:, :)
+real(r8)            :: loc(3)
+integer             :: j, n, key, itype, code
+type(obs_type)      :: observation
+type(obs_def_type)  :: obs_def
+type(location_type) :: location
+
+call init_obs(observation, 0, 0)
+allocate(records(13, max(obs_fwd_op_ens_handle%my_num_vars, 1)))
+records = 0.0_r8
+n = 0
+do j = 1, obs_fwd_op_ens_handle%my_num_vars
+   key = keys(obs_fwd_op_ens_handle%my_vars(j))
+   call get_obs_from_key(seq, key, observation)
+   call get_obs_def(observation, obs_def)
+   itype = get_obs_def_type_of_obs(obs_def)
+   if (itype <= 0) cycle
+   if (.not. use_ext_prior_this_type_of_obs(itype)) cycle
+   code = member_operator_code(get_quantity_for_type_of_obs(itype))
+   ! The altimeters' operator (obs_def_altimeter_mod) is not an interpolation of their quantity (surface pressure).
+   if (index(get_name_for_type_of_obs(itype), 'ALTIMETER') > 0) code = 0
+   if (code == 0) call error_handler(E_ERR, 'member_operators_window', 'the members have no operator for '// &
+      trim(get_name_for_type_of_obs(itype))//' (use_precomputed_FOs_these_obs_types)', source)
+   location = get_obs_def_location(obs_def)
+   loc = get_location(location)
+   n = n + 1
+   records(1, n) = real(key, r8)
+   records(2, n) = real(code, r8)
+   records(3, n) = loc(1)
+   records(4, n) = loc(2)
+   records(5, n) = loc(3)
+   records(6, n) = query_location(location, 'WHICH_VERT')
+   records(7, n) = real(itype, r8)
+   records(8, n) = real(get_obs_def_key(obs_def), r8)
+end do
+call destroy_obs(observation)
+call hook_fo_window(int(n, c_int), records)
+deallocate(records)
+
+end subroutine member_operators_window
+
+!> The members' operator for a quantity (les_da's member_fo.hpp codes; 0: none).
+integer function member_operator_code(qty)
+integer, intent(in) :: qty
+select case (qty)
+   case (QTY_U_WIND_COMPONENT);       member_operator_code = 1
+   case (QTY_V_WIND_COMPONENT);       member_operator_code = 2
+   case (QTY_VERTICAL_VELOCITY);      member_operator_code = 3
+   case (QTY_TEMPERATURE);            member_operator_code = 4
+   case (QTY_SPECIFIC_HUMIDITY);      member_operator_code = 5
+   case (QTY_VAPOR_MIXING_RATIO);     member_operator_code = 6
+   case (QTY_POTENTIAL_TEMPERATURE);  member_operator_code = 7
+   case (QTY_PRESSURE);               member_operator_code = 8
+   case (QTY_SURFACE_PRESSURE);       member_operator_code = 9
+   case (QTY_2M_TEMPERATURE);         member_operator_code = 10
+   case (QTY_2M_VAPOR_MIXING_RATIO);  member_operator_code = 11
+   case (QTY_2M_SPECIFIC_HUMIDITY);   member_operator_code = 12
+   case (QTY_10M_U_WIND_COMPONENT);   member_operator_code = 13
+   case (QTY_10M_V_WIND_COMPONENT);   member_operator_code = 14
+   case (QTY_SURFACE_ELEVATION);      member_operator_code = 15
+   case (QTY_RADAR_REFLECTIVITY);     member_operator_code = 20
+   case (QTY_BRIGHTNESS_TEMPERATURE); member_operator_code = 30
+   case default;                      member_operator_code = 0
+end select
+end function member_operator_code
+
 end module forward_operator_mod
 
