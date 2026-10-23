@@ -10,6 +10,8 @@
 !>
 !>   begin   once per filter_assim: this task's state elements (their prior ensembles, inflation mean, sd and
 !>           base, locations, quantities), each quantity's probit distribution and the settings the update uses.
+!>           same_layout 1: the elements' locations and quantities are the last call's (DART keeps them between
+!>           calls while the task's elements stay the same); the backend keeps its copies and may ignore them.
 !>           The backend transforms the ensembles to probit space (normal: none; bounded normal rank histogram,
 !>           probit_transform_mod with its default namelist) and decides which elements may be updated (the
 !>           transform succeeded and, with missing values allowed, no member is missing);
@@ -67,14 +69,14 @@ abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
                               num_qty, qty_dist, qty_lower, qty_upper, horiz_only, varying_inflate, &
                               enhanced, inf_lower, inf_upper, sd_lower, sd_max_change, inflate_only, &
-                              allow_missing) bind(C)
+                              allow_missing, same_layout) bind(C)
       import :: c_int, c_int64_t, c_double
       integer(c_int),     value :: ens_size, num_qty
       integer(c_int64_t), value :: n
       real(c_double), intent(in) :: copies(*), inf_mean(*), inf_sd(*), ss_base(*), lon(*), lat(*), vloc(*)
       integer(c_int), intent(in) :: which_vert(*), kind(*), qty_dist(*)
       real(c_double), intent(in) :: qty_lower(*), qty_upper(*)
-      integer(c_int), value      :: horiz_only, varying_inflate, enhanced, inflate_only, allow_missing
+      integer(c_int), value      :: horiz_only, varying_inflate, enhanced, inflate_only, allow_missing, same_layout
       real(c_double), value      :: inf_lower, inf_upper, sd_lower, sd_max_change
    end subroutine begin_interface
    subroutine update_interface(lon, lat, vloc, which_vert, cutoff, maxdist, vert_norm, obs_prior, obs_inc, &

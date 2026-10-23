@@ -350,7 +350,9 @@ do k = 1, max_levels
 end do
 istatus(:) = 2
 if (n < min_levels) return
-level_loc = set_location(loc(1), loc(2), 0.0_r8, VERTISSURFACE)
+! At the surface with no station height: model_mod then skips its station-height check (|z - terrain| > 300 m
+! rejected every column over the high plains, job 7917918).
+level_loc = set_location(loc(1), loc(2), MISSING_R8, VERTISSURFACE)
 call interpolate(state_handle, ens_size, level_loc, QTY_SURFACE_PRESSURE, psfc, st)
 call interpolate(state_handle, ens_size, level_loc, QTY_2M_TEMPERATURE, t2, st2)
 istatus(:) = 3
