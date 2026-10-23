@@ -418,9 +418,8 @@ integer        :: hook_num_qty
 real(c_double), allocatable :: hook_copies(:, :)
 real(r8)       :: hook_diff(7)
 logical        :: hook_compare, hook_transforms, probit_fix, probit_logit, probit_check
-real(c_double) :: hook_norm(4), hook_obs(3), hook_bounds(4)
+real(c_double) :: hook_obs(3), hook_bounds(4)
 logical        :: hook_enhanced
-type(location_type) :: hook_loc1, hook_loc2
 real(digits12) :: section_base, section_start
 real(r8)       :: section_time(8), section_max(8), section_count(4), section_count_max(4)
 ! ailes: the setup's parts: before the state's metadata (windows, the observations' locations), the state's metadata
@@ -674,12 +673,6 @@ if (hooked) then
       call error_handler(E_ERR, 'filter_assim:', &
          'the state update hook needs one group, Gaspari-Cohn localization, no obs impact table, '// &
          'no sampling error correction, no adaptive localization and probit_transform_nml defaults', source)
-   ! The vertical normalizations (location_nml): 1 / the distance of a unit vertical separation.
-   do j = 1, 4
-      hook_loc1 = set_location(0.0_r8, 0.0_r8, 1.0_r8, j)
-      hook_loc2 = set_location(0.0_r8, 0.0_r8, 0.0_r8, j)
-      hook_norm(j) = 1.0_r8 / get_dist(hook_loc1, hook_loc2)
-   end do
    ! Each quantity's distribution (normal or bounded normal rank histogram), by its index.
    hook_num_qty = 1
    if (my_num_state > 0) hook_num_qty = maxval(my_state_kind) + 1
@@ -740,7 +733,7 @@ if (hooked) then
    call hook_begin(int(ens_size, c_int), int(my_num_state, i8), hook_copies, &
       hook_rows(:, 1), hook_rows(:, 2), hook_rows(:, 3), hook_lon, hook_lat, hook_vloc, hook_which, hook_kind, &
       int(hook_num_qty, c_int), hook_qty_dist, hook_qty_lower, hook_qty_upper, &
-      hook_norm, merge(0_c_int, 1_c_int, vertical_localization_on()), &
+      merge(0_c_int, 1_c_int, vertical_localization_on()), &
       merge(1_c_int, 0_c_int, local_varying_ss_inflate), merge(1_c_int, 0_c_int, hook_enhanced), &
       hook_bounds(1), hook_bounds(2), hook_bounds(3), hook_bounds(4), merge(1_c_int, 0_c_int, inflate_only), &
       merge(1_c_int, 0_c_int, allow_missing_in_state))
@@ -922,7 +915,7 @@ BATCHES: do batch = 1, merge(num_batches, 0_c_int64_t, hook_batches)
       batch_send(j + 11) = orig_obs_prior_var(1)
       batch_send(j + 12) = obs(1)
       batch_send(j + 13) = obs_err_var
-      batch_send(j + 14) = 0.0_r8
+      batch_send(j + 14) = hook_vertical_norm(my_obs_loc(owners_index), base_obs_type)
       batch_send(j + BATCH_RECORD_HEAD + 1:j + BATCH_RECORD_HEAD + ens_size) = obs_prior
       batch_send(j + BATCH_RECORD_HEAD + ens_size + 1:j + record_length) = obs_inc
    end do
@@ -1128,8 +1121,8 @@ SEQUENTIAL_OBS: do i = 1, merge(0_i8, obs_ens_handle%num_vars, hook_batches)
       hook_obs = get_location(base_obs_loc)
       call hook_update(hook_obs(1) * DEG2RAD, hook_obs(2) * DEG2RAD, hook_obs(3), &
          int(nint(query_location(base_obs_loc, 'WHICH_VERT')), c_int), cutoff_rev, 2.0_r8 * cutoff_rev, &
-         obs_prior, obs_inc, obs_prior_mean(1), obs_prior_var(1), orig_obs_prior_mean(1), &
-         orig_obs_prior_var(1), obs(1), obs_err_var)
+         hook_vertical_norm(base_obs_loc, base_obs_type), obs_prior, obs_inc, obs_prior_mean(1), &
+         obs_prior_var(1), orig_obs_prior_mean(1), orig_obs_prior_var(1), obs(1), obs_err_var)
       section_time(6) = section_time(6) + (read_mpi_timer(section_base) - section_start)
       section_start = read_mpi_timer(section_base)
       num_close_states = 0
@@ -1347,6 +1340,36 @@ deallocate(close_state_dist,      &
 ! end dealloc
 
 end subroutine filter_assim
+
+!-------------------------------------------------------------
+
+!> ailes: the vertical normalization DART's get_dist applies from an observation of this type at this location
+!> (location_nml's for its vertical coordinate, or the type's special one): 1 / the distance of a unit vertical
+!> separation; 1 where the vertical does not count. For a state update hook, which computes the distances itself.
+
+function hook_vertical_norm(loc, obs_type) result(norm)
+
+type(location_type), intent(in) :: loc
+integer,             intent(in) :: obs_type
+real(r8)                        :: norm
+
+type(location_type) :: unit_loc, zero_loc
+integer  :: which
+real(r8) :: dist
+
+norm = 1.0_r8
+which = nint(query_location(loc, 'WHICH_VERT'))
+if (which < 1 .or. which > 4) return
+unit_loc = set_location(0.0_r8, 0.0_r8, 1.0_r8, which)
+zero_loc = set_location(0.0_r8, 0.0_r8, 0.0_r8, which)
+if (obs_type > 0) then
+   dist = get_dist(unit_loc, zero_loc, obs_type)
+else
+   dist = get_dist(unit_loc, zero_loc)
+endif
+if (dist > 0.0_r8) norm = 1.0_r8 / dist
+
+end function hook_vertical_norm
 
 !-------------------------------------------------------------
 

@@ -14,15 +14,17 @@
 !>           probit_transform_mod with its default namelist) and decides which elements may be updated (the
 !>           transform succeeded and, with missing values allowed, no member is missing);
 !>   update  per assimilated observation, instead of get_close_state and the state update loop: its location,
-!>           localization half-width and largest distance, and its prior and increments in probit space;
+!>           localization half-width and largest distance, the vertical normalization get_dist applies from it
+!>           (its type's, with location_nml's special_vert_normalization), and its prior and increments in
+!>           probit space;
 !>   finish  once, instead of the inverse transforms: the analyses (an element no observation updated gets its
 !>           prior back), the inflation, which elements any observation updated and which ones could be.
 !>
 !> qty_dist(q) is quantity q's distribution: 0 normal, 1 bounded normal rank histogram, plus 2 when bounded below
 !> (qty_lower(q)) and 4 when bounded above (qty_upper(q)).
 !>
-!> The backend reproduces the loop for one group, the threed_sphere distance (exact trigonometry, the default
-!> vertical normalizations) and Gaspari-Cohn localization, without obs-impact tables or sampling-error correction;
+!> The backend reproduces the loop for one group, the threed_sphere distance (exact trigonometry) and
+!> Gaspari-Cohn localization, without obs-impact tables or sampling-error correction;
 !> filter_assim stops with an error for any other setting.
 !>
 !> Batches (assim_tools_nml batch_observations, with dart_set_batch_hook as well): observations whose localization
@@ -52,7 +54,7 @@ public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
-                              num_qty, qty_dist, qty_lower, qty_upper, vert_norm, horiz_only, varying_inflate, &
+                              num_qty, qty_dist, qty_lower, qty_upper, horiz_only, varying_inflate, &
                               enhanced, inf_lower, inf_upper, sd_lower, sd_max_change, inflate_only, &
                               allow_missing) bind(C)
       import :: c_int, c_int64_t, c_double
@@ -60,14 +62,15 @@ abstract interface
       integer(c_int64_t), value :: n
       real(c_double), intent(in) :: copies(*), inf_mean(*), inf_sd(*), ss_base(*), lon(*), lat(*), vloc(*)
       integer(c_int), intent(in) :: which_vert(*), kind(*), qty_dist(*)
-      real(c_double), intent(in) :: qty_lower(*), qty_upper(*), vert_norm(4)
+      real(c_double), intent(in) :: qty_lower(*), qty_upper(*)
       integer(c_int), value      :: horiz_only, varying_inflate, enhanced, inflate_only, allow_missing
       real(c_double), value      :: inf_lower, inf_upper, sd_lower, sd_max_change
    end subroutine begin_interface
-   subroutine update_interface(lon, lat, vloc, which_vert, cutoff, maxdist, obs_prior, obs_inc, prior_mean, &
-                               prior_var, orig_mean, orig_var, obs, obs_var) bind(C)
+   subroutine update_interface(lon, lat, vloc, which_vert, cutoff, maxdist, vert_norm, obs_prior, obs_inc, &
+                               prior_mean, prior_var, orig_mean, orig_var, obs, obs_var) bind(C)
       import :: c_int, c_double
-      real(c_double), value      :: lon, lat, vloc, cutoff, maxdist, prior_mean, prior_var, orig_mean, orig_var
+      real(c_double), value      :: lon, lat, vloc, cutoff, maxdist, vert_norm, prior_mean, prior_var
+      real(c_double), value      :: orig_mean, orig_var
       real(c_double), value      :: obs, obs_var
       integer(c_int), value      :: which_vert
       real(c_double), intent(in) :: obs_prior(*), obs_inc(*)
@@ -109,8 +112,8 @@ end interface
 
 !> A batch record (update_batch): the observation's global index, whether it is assimilated (its probit
 !> transforms succeeded), location (radians, vertical, which_vert), localization half-width, prior mean and
-!> variance (probit space), original prior mean and variance, value and error variance, a spare, then its prior
-!> and increments (probit space).
+!> variance (probit space), original prior mean and variance, value and error variance, vertical normalization (as
+!> update's), then its prior and increments (probit space).
 integer, parameter, public :: BATCH_RECORD_HEAD = 14
 
 procedure(begin_interface),  pointer :: hook_begin  => null()
