@@ -221,6 +221,18 @@ namelist / assim_tools_nml / cutoff, sort_obs_inc,                         &
    convert_all_state_verticals_first, convert_all_obs_verticals_first,     &
    print_section_timing, compare_state_update_hook, batch_observations
 
+! ailes: this task's state elements' metadata and the state update hook's per-element arrays, kept between
+! filter_assim calls while the task's elements stay the same (DART's distribution does not change during a run), so
+! that get_state_meta_data and the hook's per-element loop run once (DATA_ASSIMILATION_PLAN.md §5.2.1). Only with
+! the hook's own transforms; the comparison (compare_state_update_hook) rebuilds them every call.
+integer(i8),         allocatable :: cached_indx(:)
+type(location_type), allocatable :: cached_loc(:)
+integer,             allocatable :: cached_kind(:)
+real(c_double),      allocatable :: cached_lon(:), cached_lat(:), cached_vloc(:)
+real(c_double),      allocatable :: cached_qty_lower(:), cached_qty_upper(:)
+integer(c_int),      allocatable :: cached_which(:), cached_kind_c(:), cached_qty_dist(:)
+logical :: cached_hook = .false.
+
 !============================================================================
 
 contains
@@ -407,14 +419,14 @@ logical :: local_obs_inflate
 ! 4 get_close_obs, 5 get_close_state, 6 the state update loop (localization, regression, inflation), 7 the
 ! observation update loop, 8 the inverse transforms; counts: close states, states updated, close obs, obs updated.
 ! ailes: the state's probit transforms and update in an external backend (state_update_hook_mod): this task's
-! elements' locations (radians), vertical coordinates and quantities, each quantity's distribution, whether each
-! element may be updated (DART's and the backend's) and which ones an observation updated.
+! elements' locations (radians), vertical coordinates and quantities and each quantity's distribution (the module's
+! cached_* arrays), whether each element may be updated (DART's and the backend's) and which ones an observation
+! updated.
 logical :: hooked
-real(c_double), allocatable :: hook_lon(:), hook_lat(:), hook_vloc(:), hook_rows(:, :)
-integer(c_int), allocatable :: hook_which(:), hook_ok(:), hook_updated(:), hook_kind(:), hook_backend_ok(:)
-integer(c_int), allocatable :: hook_qty_dist(:)
-real(c_double), allocatable :: hook_qty_lower(:), hook_qty_upper(:)
+real(c_double), allocatable :: hook_rows(:, :)
+integer(c_int), allocatable :: hook_ok(:), hook_updated(:), hook_backend_ok(:)
 integer        :: hook_num_qty
+logical        :: metadata_cached, hook_same_layout
 real(c_double), allocatable :: hook_copies(:, :)
 real(r8)       :: hook_diff(7)
 logical        :: hook_compare, hook_transforms, probit_fix, probit_logit, probit_check
@@ -578,24 +590,44 @@ my_num_state = get_my_num_vars(ens_handle)
 call get_my_vars(ens_handle, my_state_indx)
 setup_time(1) = read_mpi_timer(section_base)
 
-! Get the location and kind of all my state variables
-do i = 1, ens_handle%my_num_vars
-   call get_state_meta_data(my_state_indx(i), my_state_loc(i), my_state_kind(i))
-   state_probit_trans_ok(i) = .false.
-   if (hook_transforms) cycle
+! Get the location and kind of all my state variables (ailes: with the hook's own transforms, the last call's while
+! this task's elements are the same)
+metadata_cached = .false.
+if (hook_transforms .and. allocated(cached_indx)) then
+   if (size(cached_indx) == ens_handle%my_num_vars) metadata_cached = all(cached_indx == my_state_indx)
+endif
+if (metadata_cached) then
+   my_state_loc  = cached_loc
+   my_state_kind = cached_kind
+   state_probit_trans_ok = .false.
+else
+   do i = 1, ens_handle%my_num_vars
+      call get_state_meta_data(my_state_indx(i), my_state_loc(i), my_state_kind(i))
+      state_probit_trans_ok(i) = .false.
+      if (hook_transforms) cycle
 
-   ! Need to specify what kind of prior to use for each
-   call probit_dist_info(my_state_kind(i), .true., .false., dist_for_state, &
-      bounded_below, bounded_above, lower_bound, upper_bound)
+      ! Need to specify what kind of prior to use for each
+      call probit_dist_info(my_state_kind(i), .true., .false., dist_for_state, &
+         bounded_below, bounded_above, lower_bound, upper_bound)
 
-   ! Convert all my state variables to appropriate probit space
-   state_prior(:, i) = ens_handle%copies(1:ens_size, i)
-   call transform_to_probit(ens_size, ens_handle%copies(1:ens_size, i), dist_for_state, &
-      state_dist_params(i), probit_ens, .false., &
-      bounded_below, bounded_above, lower_bound, upper_bound, ierr)
-   state_probit_trans_ok(i) = (ierr == 0)
-   if(state_probit_trans_ok(i)) ens_handle%copies(1:ens_size, i) = probit_ens
-end do
+      ! Convert all my state variables to appropriate probit space
+      state_prior(:, i) = ens_handle%copies(1:ens_size, i)
+      call transform_to_probit(ens_size, ens_handle%copies(1:ens_size, i), dist_for_state, &
+         state_dist_params(i), probit_ens, .false., &
+         bounded_below, bounded_above, lower_bound, upper_bound, ierr)
+      state_probit_trans_ok(i) = (ierr == 0)
+      if(state_probit_trans_ok(i)) ens_handle%copies(1:ens_size, i) = probit_ens
+   end do
+   if (hook_transforms) then
+      if (allocated(cached_indx)) deallocate(cached_indx, cached_loc, cached_kind)
+      allocate(cached_indx(ens_handle%my_num_vars), cached_loc(ens_handle%my_num_vars), &
+               cached_kind(ens_handle%my_num_vars))
+      cached_indx = my_state_indx
+      cached_loc  = my_state_loc
+      cached_kind = my_state_kind
+      cached_hook = .false.  ! the hook's arrays follow from these
+   endif
+endif
 
 setup_time(2) = read_mpi_timer(section_base)
 
@@ -690,52 +722,62 @@ if (hooked) then
    ! Each quantity's distribution (normal or bounded normal rank histogram), by its index.
    hook_num_qty = 1
    if (my_num_state > 0) hook_num_qty = maxval(my_state_kind) + 1
-   allocate(hook_lon(my_num_state), hook_lat(my_num_state), hook_vloc(my_num_state), &
-            hook_which(my_num_state), hook_ok(my_num_state), hook_updated(my_num_state), &
-            hook_rows(my_num_state, 3), hook_kind(my_num_state), hook_backend_ok(my_num_state), &
-            hook_qty_dist(0:hook_num_qty - 1), hook_qty_lower(0:hook_num_qty - 1), &
-            hook_qty_upper(0:hook_num_qty - 1))
-   hook_qty_dist  = -1
-   hook_qty_lower = 0.0_r8
-   hook_qty_upper = 0.0_r8
-   do j = 1, my_num_state
-      hook_obs = get_location(my_state_loc(j))
-      hook_lon(j)   = hook_obs(1) * DEG2RAD
-      hook_lat(j)   = hook_obs(2) * DEG2RAD
-      hook_vloc(j)  = hook_obs(3)
-      hook_which(j) = nint(query_location(my_state_loc(j), 'WHICH_VERT'))
-      hook_kind(j)  = my_state_kind(j)
-      if (hook_qty_dist(my_state_kind(j)) < 0) then
-         call probit_dist_info(my_state_kind(j), .true., .false., dist_for_state, &
-            bounded_below, bounded_above, lower_bound, upper_bound)
-         if (dist_for_state == NORMAL_DISTRIBUTION) then
-            hook_qty_dist(my_state_kind(j)) = 0
-         else if (dist_for_state == BOUNDED_NORMAL_RH_DISTRIBUTION) then
-            hook_qty_dist(my_state_kind(j)) = 1
-         else
-            call error_handler(E_ERR, 'filter_assim:', 'the state update hook needs normal or bounded '// &
-               'normal rank histogram state distributions', source)
+   allocate(hook_ok(my_num_state), hook_updated(my_num_state), hook_rows(my_num_state, 3), &
+            hook_backend_ok(my_num_state))
+   ! The elements' locations, quantities and the quantities' distributions (cached_*): the last call's when the
+   ! elements are (and the backend keeps its copies), else built here.
+   hook_same_layout = metadata_cached .and. cached_hook .and. .not. hook_compare
+   if (.not. hook_same_layout) then
+      if (allocated(cached_lon)) deallocate(cached_lon, cached_lat, cached_vloc, cached_which, cached_kind_c, &
+                                            cached_qty_dist, cached_qty_lower, cached_qty_upper)
+      allocate(cached_lon(my_num_state), cached_lat(my_num_state), cached_vloc(my_num_state), &
+               cached_which(my_num_state), cached_kind_c(my_num_state), cached_qty_dist(0:hook_num_qty - 1), &
+               cached_qty_lower(0:hook_num_qty - 1), cached_qty_upper(0:hook_num_qty - 1))
+      cached_qty_dist  = -1
+      cached_qty_lower = 0.0_r8
+      cached_qty_upper = 0.0_r8
+      do j = 1, my_num_state
+         hook_obs = get_location(my_state_loc(j))
+         cached_lon(j)    = hook_obs(1) * DEG2RAD
+         cached_lat(j)    = hook_obs(2) * DEG2RAD
+         cached_vloc(j)   = hook_obs(3)
+         cached_which(j)  = nint(query_location(my_state_loc(j), 'WHICH_VERT'))
+         cached_kind_c(j) = my_state_kind(j)
+         if (cached_qty_dist(my_state_kind(j)) < 0) then
+            call probit_dist_info(my_state_kind(j), .true., .false., dist_for_state, &
+               bounded_below, bounded_above, lower_bound, upper_bound)
+            if (dist_for_state == NORMAL_DISTRIBUTION) then
+               cached_qty_dist(my_state_kind(j)) = 0
+            else if (dist_for_state == BOUNDED_NORMAL_RH_DISTRIBUTION) then
+               cached_qty_dist(my_state_kind(j)) = 1
+            else
+               call error_handler(E_ERR, 'filter_assim:', 'the state update hook needs normal or bounded '// &
+                  'normal rank histogram state distributions', source)
+            endif
+            if (bounded_below) cached_qty_dist(my_state_kind(j)) = cached_qty_dist(my_state_kind(j)) + 2
+            if (bounded_above) cached_qty_dist(my_state_kind(j)) = cached_qty_dist(my_state_kind(j)) + 4
+            cached_qty_lower(my_state_kind(j)) = lower_bound
+            cached_qty_upper(my_state_kind(j)) = upper_bound
          endif
-         if (bounded_below) hook_qty_dist(my_state_kind(j)) = hook_qty_dist(my_state_kind(j)) + 2
-         if (bounded_above) hook_qty_dist(my_state_kind(j)) = hook_qty_dist(my_state_kind(j)) + 4
-         hook_qty_lower(my_state_kind(j)) = lower_bound
-         hook_qty_upper(my_state_kind(j)) = upper_bound
-      endif
-      ! Whether DART may update the element, for the comparison
-      hook_ok(j) = 0
-      if (hook_compare) then
+      end do
+      where (cached_qty_dist < 0) cached_qty_dist = 0
+      cached_hook = .not. hook_compare
+   endif
+   ! Whether DART may update each element, for the comparison
+   hook_ok = 0
+   if (hook_compare) then
+      do j = 1, my_num_state
          if (state_probit_trans_ok(j)) hook_ok(j) = 1
          if (allow_missing_in_state) then
             if (any(ens_handle%copies(1:ens_size, j) == MISSING_R8)) hook_ok(j) = 0
          endif
-      endif
-      hook_rows(j, 1) = ens_handle%copies(ENS_INF_COPY, j)
-      hook_rows(j, 2) = ens_handle%copies(ENS_INF_SD_COPY, j)
-      hook_rows(j, 3) = ens_handle%copies(ENS_SD_COPY, j)
-   end do
+      end do
+   endif
+   hook_rows(:, 1) = ens_handle%copies(ENS_INF_COPY, :)
+   hook_rows(:, 2) = ens_handle%copies(ENS_INF_SD_COPY, :)
+   hook_rows(:, 3) = ens_handle%copies(ENS_SD_COPY, :)
    call get_inflation_settings(inflate, hook_enhanced, hook_bounds(1), hook_bounds(2), hook_bounds(3), &
       hook_bounds(4))
-   where (hook_qty_dist < 0) hook_qty_dist = 0
    ! The members' priors as one contiguous array (copies(1:ens_size, :) is a strided section of all the
    ! copies; when comparing, DART has transformed them).
    allocate(hook_copies(ens_size, my_num_state))
@@ -745,12 +787,12 @@ if (hooked) then
       hook_copies = ens_handle%copies(1:ens_size, :)
    endif
    call hook_begin(int(ens_size, c_int), int(my_num_state, i8), hook_copies, &
-      hook_rows(:, 1), hook_rows(:, 2), hook_rows(:, 3), hook_lon, hook_lat, hook_vloc, hook_which, hook_kind, &
-      int(hook_num_qty, c_int), hook_qty_dist, hook_qty_lower, hook_qty_upper, &
+      hook_rows(:, 1), hook_rows(:, 2), hook_rows(:, 3), cached_lon, cached_lat, cached_vloc, cached_which, &
+      cached_kind_c, int(hook_num_qty, c_int), cached_qty_dist, cached_qty_lower, cached_qty_upper, &
       merge(0_c_int, 1_c_int, vertical_localization_on()), &
       merge(1_c_int, 0_c_int, local_varying_ss_inflate), merge(1_c_int, 0_c_int, hook_enhanced), &
       hook_bounds(1), hook_bounds(2), hook_bounds(3), hook_bounds(4), merge(1_c_int, 0_c_int, inflate_only), &
-      merge(1_c_int, 0_c_int, allow_missing_in_state))
+      merge(1_c_int, 0_c_int, allow_missing_in_state), merge(1_c_int, 0_c_int, hook_same_layout))
 endif
 if (hook_batches) then
    ! What batches need besides the hook: no single state-space inflation (a value passed from observation to
@@ -1312,8 +1354,7 @@ if (hook_compare) then
       '; inflation mean, sd max |diff| ', hook_diff(5:6), '; may-update flags differing ', hook_diff(7)
    call error_handler(E_ALLMSG, 'filter_assim:', msgstring)
 endif
-if (hooked) deallocate(hook_copies, hook_lon, hook_lat, hook_vloc, hook_which, hook_ok, hook_updated, &
-                       hook_rows, hook_kind, hook_backend_ok, hook_qty_dist, hook_qty_lower, hook_qty_upper)
+if (hooked) deallocate(hook_copies, hook_ok, hook_updated, hook_rows, hook_backend_ok)
 deallocate(state_updated, state_prior)
 section_time(8) = read_mpi_timer(section_base) - section_start
 if (print_section_timing) then
