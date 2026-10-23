@@ -807,15 +807,25 @@ if (hook_batches) then
          envar_lower(j) = lower_bound
          envar_upper(j) = upper_bound
       end do
+      ! With per-type vertical normalizations (location_nml special_vert_normalization_*) get_dist needs an
+      ! observation type, and without one it indexes them with the absent argument (job 7916242: SIGSEGV). The
+      ! default normalization: that of the first observation whose type has the default cutoff (not special).
       envar_vert_norm = 0.0_r8
-      if (vertical_localization_on() .and. obs_ens_handle%num_vars > 0) then
-         call get_obs_from_key(obs_seq, keys(1), observation)
-         call get_obs_def(observation, obs_def)
-         envar_unit = get_obs_def_location(obs_def)
-         envar_zero = envar_unit
-         call set_vertical(envar_unit, 1.0_r8, VERTISHEIGHT)
-         call set_vertical(envar_zero, 0.0_r8, VERTISHEIGHT)
-         if (get_dist(envar_unit, envar_zero) > 0.0_r8) envar_vert_norm = 1.0_r8 / get_dist(envar_unit, envar_zero)
+      if (vertical_localization_on()) then
+         do i = 1, obs_ens_handle%num_vars
+            call get_obs_from_key(obs_seq, keys(i), observation)
+            call get_obs_def(observation, obs_def)
+            base_obs_type = get_obs_def_type_of_obs(obs_def)
+            if (base_obs_type <= 0) cycle
+            if (cutoff_list(base_obs_type) /= cutoff) cycle
+            envar_unit = get_obs_def_location(obs_def)
+            envar_zero = envar_unit
+            call set_vertical(envar_unit, 1.0_r8, VERTISHEIGHT)
+            call set_vertical(envar_zero, 0.0_r8, VERTISHEIGHT)
+            if (get_dist(envar_unit, envar_zero, base_obs_type) > 0.0_r8) &
+               envar_vert_norm = 1.0_r8 / get_dist(envar_unit, envar_zero, base_obs_type)
+            exit
+         end do
       endif
       call hook_envar(int(my_num_obs, c_int64_t), envar_copies, envar_value, envar_err_var, batch_obs_lon, &
          batch_obs_lat, batch_obs_vloc, batch_obs_which, batch_obs_ok, my_obs_indx, envar_dist, envar_lower, &
