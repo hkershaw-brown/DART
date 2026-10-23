@@ -1357,11 +1357,15 @@ type(location_type) :: unit_loc, zero_loc
 integer  :: which
 real(r8) :: dist
 
+! (set_vertical on copies of the observation's location, which every location module has: assim_tools_mod builds
+! with any of them, though the hook is threed_sphere's.)
 norm = 1.0_r8
 which = nint(query_location(loc, 'WHICH_VERT'))
 if (which < 1 .or. which > 4) return
-unit_loc = set_location(0.0_r8, 0.0_r8, 1.0_r8, which)
-zero_loc = set_location(0.0_r8, 0.0_r8, 0.0_r8, which)
+unit_loc = loc
+zero_loc = loc
+call set_vertical(unit_loc, 1.0_r8, which)
+call set_vertical(zero_loc, 0.0_r8, which)
 if (obs_type > 0) then
    dist = get_dist(unit_loc, zero_loc, obs_type)
 else
