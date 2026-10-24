@@ -28,7 +28,7 @@ use obs_def_utilities_mod, only : set_debug_fwd_op
 use time_manager_mod,      only : time_type, get_time, set_time, operator(/=), operator(>),   &
                                   operator(-), print_time, operator(+)
 
-use utilities_mod,         only : error_handler, E_ERR, E_MSG, E_DBG,                         &
+use utilities_mod,         only : error_handler, E_ERR, E_MSG, E_DBG, E_ALLMSG,               &
                                   logfileunit, nmlfileunit, timestamp,                        &
                                   do_output, find_namelist_in_file, check_namelist_read,      &
                                   open_file, close_file, do_nml_file, do_nml_term, to_upper,  &
@@ -1618,7 +1618,7 @@ subroutine ailes_inflate(ens_handle, inflate_copy, inflate, grp_bot, grp_top)
 
 type(ensemble_type),         intent(inout) :: ens_handle
 integer,                     intent(in)    :: inflate_copy, grp_bot, grp_top
-type(adaptive_inflate_type), intent(in)    :: inflate
+type(adaptive_inflate_type), intent(inout) :: inflate
 
 integer(c_int), allocatable, save :: kinds(:), qty_dist(:)
 real(c_double), allocatable, save :: qty_lower(:), qty_upper(:)
@@ -1627,6 +1627,14 @@ integer     :: k, nq, dist
 integer(i8) :: j
 logical     :: bounded_below, bounded_above
 real(r8)    :: lower_bound, upper_bound
+! AILES_INFLATE_CHECK=1: DART's own loop on a copy as well, and per quantity the largest difference (INFLATE_COMPARE)
+logical, save :: check_read = .false., check = .false.
+character(len=8) :: env
+integer :: status, ierr, m
+real(r8), allocatable :: saved(:, :), worst(:), probit_ens(:)
+integer(i8), allocatable :: differ(:), count(:)
+real(r8) :: probit_mean
+type(distribution_params_type) :: params
 
 if (grp_bot /= 1 .or. grp_top /= ens_size .or. .not. deterministic_inflate(inflate)) &
    call error_handler(E_ERR, 'ailes_inflate', 'the inflation hook needs one group and deterministic inflation', &
@@ -1660,9 +1668,50 @@ if (kinds_for /= ens_handle%my_num_vars) then
    end do
    kinds_for = ens_handle%my_num_vars
 endif
+if (.not. check_read) then
+   call get_environment_variable('AILES_INFLATE_CHECK', env, status = status)
+   check = status == 0 .and. trim(env) == '1'
+   check_read = .true.
+endif
+if (check) then
+   allocate(saved(ens_handle%num_copies, max(ens_handle%my_num_vars, 1_i8)))
+   if (ens_handle%my_num_vars > 0) saved = ens_handle%copies(:, 1:ens_handle%my_num_vars)
+endif
 call hook_inflate(int(ens_size, c_int), int(ens_handle%my_num_vars, c_int64_t), int(ens_handle%num_copies, c_int), &
    ens_handle%copies, int(inflate_copy, c_int), kinds, int(size(qty_dist), c_int), qty_dist, qty_lower, qty_upper, &
    merge(1_c_int, 0_c_int, get_missing_ok_status()))
+if (check) then
+   ! filter_ensemble_inflate's own loop on the saved copies
+   allocate(probit_ens(ens_size), worst(0:size(qty_dist) - 1), differ(0:size(qty_dist) - 1), &
+            count(0:size(qty_dist) - 1))
+   worst = 0.0_r8
+   differ = 0
+   count = 0
+   do j = 1, ens_handle%my_num_vars
+      call probit_dist_info(int(kinds(j)), .true., .true., dist, bounded_below, bounded_above, lower_bound, &
+         upper_bound)
+      call transform_to_probit(ens_size, saved(1:ens_size, j), dist, params, probit_ens, .false., &
+         bounded_below, bounded_above, lower_bound, upper_bound, ierr)
+      if (ierr == 0) then
+         probit_mean = sum(probit_ens) / ens_size
+         call inflate_ens(inflate, probit_ens, probit_mean, saved(inflate_copy, j))
+         call transform_from_probit(ens_size, probit_ens, params, saved(1:ens_size, j))
+      endif
+      k = kinds(j)
+      count(k) = count(k) + 1
+      if (any(saved(1:ens_size, j) /= ens_handle%copies(1:ens_size, j))) differ(k) = differ(k) + 1
+      do m = 1, ens_size
+         worst(k) = max(worst(k), abs(saved(m, j) - ens_handle%copies(m, j)))
+      end do
+   end do
+   do k = 0, size(qty_dist) - 1
+      if (count(k) == 0) cycle
+      write(msgstring, '(A,I5,A,I4,A,I10,A,I10,A,ES12.4)') 'INFLATE_COMPARE task ', my_task_id(), ' quantity ', k, &
+         ': ', count(k), ' elements, ', differ(k), ' differ, largest |GPU - DART| ', worst(k)
+      call error_handler(E_ALLMSG, 'ailes_inflate', msgstring, source)
+   end do
+   deallocate(saved, probit_ens, worst, differ, count)
+endif
 
 end subroutine ailes_inflate
 
