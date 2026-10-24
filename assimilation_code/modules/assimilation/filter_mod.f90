@@ -1730,7 +1730,9 @@ end subroutine ailes_inflate
 !> ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.2): the model advance without transposes. This task's var-complete
 !> copies (DART's round-robin elements: element i on task mod(i - 1, tasks)) go to the backend (state_update_hook_mod's
 !> advance), which exchanges each member's slice with that member's server directly: the analyses out, the priors
-!> back. The members' times then become the target, as advance_state's (one model time step).
+!> back. The members' times then become the target: a whole number of model time steps ahead, as advance_state's.
+!> More than one when DART skips windows without observations (the end-aligned windows of DATA_ASSIMILATION_PLAN.md
+!> §4.3.2 at a run's start, or a gap in the observations); the members advance to the target in one request.
 
 subroutine ailes_advance(ens_handle, ens_size, target_time)
 
@@ -1739,7 +1741,7 @@ integer,             intent(in)    :: ens_size
 type(time_type),     intent(in)    :: target_time
 
 integer       :: i, days, seconds
-integer(i8)   :: j
+integer(i8)   :: j, ahead, step
 logical, save :: checked = .false.
 
 if (.not. checked) then
@@ -1753,8 +1755,14 @@ if (.not. checked) then
 endif
 do i = 1, ens_handle%my_num_copies
    if (ens_handle%my_copies(i) > ens_size) cycle
-   if (ens_handle%time(i) + get_model_time_step() /= target_time) &
-      call error_handler(E_ERR, 'ailes_advance', 'the advance hook advances one model time step', source)
+   if (.not. target_time > ens_handle%time(i)) &
+      call error_handler(E_ERR, 'ailes_advance', 'the advance hook advances forward', source)
+   call get_time(target_time - ens_handle%time(i), seconds, days)
+   ahead = int(days, i8) * 86400_i8 + int(seconds, i8)
+   call get_time(get_model_time_step(), seconds, days)
+   step = int(days, i8) * 86400_i8 + int(seconds, i8)
+   if (mod(ahead, step) /= 0_i8) &
+      call error_handler(E_ERR, 'ailes_advance', 'the advance hook advances whole model time steps', source)
 end do
 call get_time(target_time, seconds, days)
 call hook_advance(int(ens_size, c_int), int(ens_handle%my_num_vars, c_int64_t), int(ens_handle%num_copies, c_int), &
