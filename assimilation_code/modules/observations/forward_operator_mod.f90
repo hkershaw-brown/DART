@@ -17,7 +17,7 @@ use time_manager_mod,      only : time_type, get_time
 
 use utilities_mod,         only : error_handler, E_ERR
 
-use mpi_utilities_mod,     only : my_task_id
+use mpi_utilities_mod,     only : my_task_id, task_count
 
 use obs_sequence_mod,      only : init_obs, destroy_obs, obs_sequence_type, &
                                   obs_type, get_obs_values, get_qc,         &
@@ -41,8 +41,12 @@ use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_typ
 use location_mod,          only : location_type, get_location, query_location
 
 use state_update_hook_mod, only : fo_hook_mode, hook_fo_window, hook_fo_done, fo_hook_posterior, &
-                                  fgat_hook_active, hook_fgat_window
-use iso_c_binding,         only : c_int, c_double
+                                  fgat_hook_active, hook_fgat_window, fo_inflation_copy
+use iso_c_binding,         only : c_int, c_int64_t, c_double
+
+use algorithm_info_mod,    only : probit_dist_info
+
+use distribution_params_mod, only : NORMAL_DISTRIBUTION, BOUNDED_NORMAL_RH_DISTRIBUTION
 
 use ensemble_manager_mod,  only : ensemble_type, compute_copy_mean_var, &
                                   get_my_num_copies, copies_in_window,  &
@@ -66,7 +70,8 @@ implicit none
 
 private
 
-public :: get_obs_ens_distrib_state, get_expected_obs_distrib_state, member_operators_ahead
+public :: get_obs_ens_distrib_state, get_expected_obs_distrib_state, member_operators_ahead, &
+          ailes_obs_inflation_dist
 
 character(len=*), parameter :: source = 'forward_operator_mod.f90'
 
@@ -262,7 +267,7 @@ else ! distributed state
    ! precomputed types go to the backend, which has every member evaluate them, before the loop (the posterior
    ! operators too with fo_hook_posterior).
    if ((isprior .or. fo_hook_posterior()) .and. fo_hook_mode() > 0) &
-      call member_operators_window(seq, keys, obs_fwd_op_ens_handle, isprior)
+      call member_operators_window(seq, keys, obs_fwd_op_ens_handle, isprior, ens_handle)
 
    MY_OBSERVATIONS: do j = 1,  obs_fwd_op_ens_handle%my_num_vars
 
@@ -563,14 +568,16 @@ end subroutine check_forward_operator_istatus
 !> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): this task's observations of obs_kind_nml's precomputed types as the
 !> fo hook's records (state_update_hook_mod; member_operator_record), sent to the backend. Every task,
 !> collectively; the members evaluate them on their priors (or take the values they kept from their advance, §4.3.2),
-!> or (isprior false) on the analyses the push hook gave them.
+!> or (isprior false) on the analyses the push hook gave them. For the prior, the backend gets the state's copies
+!> and the prior inflation's copy (§4.3.2 P2).
 
-subroutine member_operators_window(seq, keys, obs_fwd_op_ens_handle, isprior)
+subroutine member_operators_window(seq, keys, obs_fwd_op_ens_handle, isprior, ens_handle)
 
 type(obs_sequence_type), intent(in) :: seq
 integer,                 intent(in) :: keys(:)
 type(ensemble_type),     intent(in) :: obs_fwd_op_ens_handle
 logical,                 intent(in) :: isprior
+type(ensemble_type),     intent(in) :: ens_handle
 
 real(c_double), allocatable :: records(:, :)
 integer             :: j, n
@@ -585,10 +592,50 @@ do j = 1, obs_fwd_op_ens_handle%my_num_vars
       n = n + 1
 end do
 call destroy_obs(observation)
-call hook_fo_window(int(n, c_int), records, merge(0_c_int, 1_c_int, isprior))
+! The backend finds an element's inflation by DART's round-robin layout (element i on task mod(i - 1, tasks)).
+if (isprior .and. fo_inflation_copy() > 0 .and. ens_handle%my_num_vars > 0) then
+   if (ens_handle%my_vars(1) /= my_task_id() + 1 .or. ens_handle%my_vars(ens_handle%my_num_vars) /= &
+       my_task_id() + 1 + (ens_handle%my_num_vars - 1) * task_count()) &
+      call error_handler(E_ERR, 'member_operators_window', 'the members'' inflated values need DART''s '// &
+         'round-robin state elements', source)
+endif
+call hook_fo_window(int(n, c_int), records, merge(0_c_int, 1_c_int, isprior), &
+   int(ens_handle%my_num_vars, c_int64_t), int(ens_handle%num_copies, c_int), ens_handle%copies, &
+   int(merge(fo_inflation_copy(), 0, isprior), c_int))
 deallocate(records)
 
 end subroutine member_operators_window
+
+!------------------------------------------------------------------------------
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.3.2 P2): an observation type's prior inflation distribution, for les_da's
+!> inflation of the members' values: its quantity's probit_inflation (the QCEFF table), as dist 0 normal or 1 bounded
+!> normal rank histogram plus 2 bounded below and 4 above, and the bounds; -1 for another distribution.
+
+subroutine ailes_obs_inflation_dist(itype, dist, lower, upper) bind(C, name='ailes_obs_inflation_dist')
+
+integer(c_int), value       :: itype
+integer(c_int), intent(out) :: dist
+real(c_double), intent(out) :: lower, upper
+
+integer  :: dist_type
+logical  :: bounded_below, bounded_above
+real(r8) :: lower_bound, upper_bound
+
+call probit_dist_info(get_quantity_for_type_of_obs(int(itype)), .true., .true., dist_type, &
+   bounded_below, bounded_above, lower_bound, upper_bound)
+if (dist_type == NORMAL_DISTRIBUTION) then
+   dist = 0
+else if (dist_type == BOUNDED_NORMAL_RH_DISTRIBUTION) then
+   dist = 1
+   if (bounded_below) dist = dist + 2
+   if (bounded_above) dist = dist + 4
+else
+   dist = -1
+endif
+lower = lower_bound
+upper = upper_bound
+
+end subroutine ailes_obs_inflation_dist
 
 !------------------------------------------------------------------------------
 !> ailes (DATA_ASSIMILATION_PLAN.md §4.3.2 P3): before the advance to the next window, task 0 sends the window's
