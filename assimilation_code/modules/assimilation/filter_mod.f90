@@ -37,8 +37,10 @@ use utilities_mod,         only : error_handler, E_ERR, E_MSG, E_DBG,           
 use assim_model_mod,       only : static_init_assim_model, get_model_size,                    &
                                   end_assim_model,  get_state_meta_data, get_model_time_step
 
-use state_update_hook_mod, only : advance_hook_active, hook_advance
-use iso_c_binding,         only : c_int, c_int64_t
+use state_update_hook_mod, only : advance_hook_active, hook_advance, inflate_hook_active, hook_inflate
+use distribution_params_mod, only : NORMAL_DISTRIBUTION, BOUNDED_NORMAL_RH_DISTRIBUTION
+use iso_c_binding,         only : c_int, c_int64_t, c_double
+use adaptive_inflate_mod,  only : deterministic_inflate
 
 use assim_tools_mod,       only : filter_assim, set_assim_tools_trace, test_state_copies
 use obs_model_mod,         only : move_ahead, advance_state, set_obs_model_trace
@@ -1601,6 +1603,64 @@ end subroutine filter_set_window_time
 !-------------------------------------------------------------------------
 
 !-----------------------------------------------------------
+!> ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.3a): filter_ensemble_inflate's loop on the backend
+!> (state_update_hook_mod's inflate): this task's copies, each element's quantity (kept from the first call while
+!> the elements stay the same) and each quantity's inflation distribution (probit_dist_info's probit_inflation:
+!> normal, or a bounded normal rank histogram with its bounds). Deterministic inflation of the one group only.
+
+subroutine ailes_inflate(ens_handle, inflate_copy, inflate, grp_bot, grp_top)
+
+type(ensemble_type),         intent(inout) :: ens_handle
+integer,                     intent(in)    :: inflate_copy, grp_bot, grp_top
+type(adaptive_inflate_type), intent(in)    :: inflate
+
+integer(c_int), allocatable, save :: kinds(:), qty_dist(:)
+real(c_double), allocatable, save :: qty_lower(:), qty_upper(:)
+integer(i8),                 save :: kinds_for = -1
+integer     :: k, nq, dist
+integer(i8) :: j
+logical     :: bounded_below, bounded_above
+real(r8)    :: lower_bound, upper_bound
+
+if (grp_bot /= 1 .or. grp_top /= ens_size .or. .not. deterministic_inflate(inflate)) &
+   call error_handler(E_ERR, 'ailes_inflate', 'the inflation hook needs one group and deterministic inflation', &
+      source)
+if (kinds_for /= ens_handle%my_num_vars) then
+   if (allocated(kinds)) deallocate(kinds, qty_dist, qty_lower, qty_upper)
+   allocate(kinds(max(ens_handle%my_num_vars, 1_i8)))
+   do j = 1, ens_handle%my_num_vars
+      call get_state_meta_data(ens_handle%my_vars(j), qty = k)
+      kinds(j) = k
+   end do
+   nq = 1
+   if (ens_handle%my_num_vars > 0) nq = maxval(kinds(1:ens_handle%my_num_vars)) + 1
+   allocate(qty_dist(0:nq - 1), qty_lower(0:nq - 1), qty_upper(0:nq - 1))
+   qty_dist = 0
+   qty_lower = 0.0_r8
+   qty_upper = 0.0_r8
+   do k = 0, nq - 1
+      if (.not. any(kinds(1:ens_handle%my_num_vars) == k)) cycle
+      call probit_dist_info(k, .true., .true., dist, bounded_below, bounded_above, lower_bound, upper_bound)
+      if (dist == BOUNDED_NORMAL_RH_DISTRIBUTION) then
+         qty_dist(k) = 1
+      else if (dist /= NORMAL_DISTRIBUTION) then
+         call error_handler(E_ERR, 'ailes_inflate', 'the inflation hook needs normal or bounded normal rank '// &
+            'histogram inflation distributions', source)
+      endif
+      if (bounded_below) qty_dist(k) = qty_dist(k) + 2
+      if (bounded_above) qty_dist(k) = qty_dist(k) + 4
+      qty_lower(k) = lower_bound
+      qty_upper(k) = upper_bound
+   end do
+   kinds_for = ens_handle%my_num_vars
+endif
+call hook_inflate(int(ens_size, c_int), int(ens_handle%my_num_vars, c_int64_t), int(ens_handle%num_copies, c_int), &
+   ens_handle%copies, int(inflate_copy, c_int), kinds, int(size(qty_dist), c_int), qty_dist, qty_lower, qty_upper, &
+   merge(1_c_int, 0_c_int, get_missing_ok_status()))
+
+end subroutine ailes_inflate
+
+!-----------------------------------------------------------
 !> ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.2): the model advance without transposes. This task's var-complete
 !> copies (DART's round-robin elements: element i on task mod(i - 1, tasks)) go to the backend (state_update_hook_mod's
 !> advance), which exchanges each member's slice with that member's server directly: the analyses out, the priors
@@ -1684,6 +1744,9 @@ do group = 1, num_groups
          write(msgstring, *) 'internal error: missing arguments for RTPS inflation, should not happen'
          call error_handler(E_ERR,'filter_ensemble_inflate',msgstring,source)
       endif 
+   else if (inflate_hook_active()) then
+      ! ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.3a): the loop below on the GPU backend
+      call ailes_inflate(ens_handle, inflate_copy, inflate, grp_bot, grp_top)
    else 
 
       ! This is an initial test of doing inflation in probit space
