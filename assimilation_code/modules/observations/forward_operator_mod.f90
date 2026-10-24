@@ -39,7 +39,7 @@ use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_typ
 
 use location_mod,          only : location_type, get_location, query_location
 
-use state_update_hook_mod, only : fo_hook_mode, hook_fo_window, hook_fo_done
+use state_update_hook_mod, only : fo_hook_mode, hook_fo_window, hook_fo_done, fo_hook_posterior
 use iso_c_binding,         only : c_int, c_double
 
 use ensemble_manager_mod,  only : ensemble_type, compute_copy_mean_var, &
@@ -254,8 +254,10 @@ else ! distributed state
 
    ! Loop through all my observations in the set
    ! ailes: the members' forward operators (state_update_hook_mod's fo hook): this task's observations of the
-   ! precomputed types go to the backend, which has every member evaluate them, before the loop.
-   if (isprior .and. fo_hook_mode() > 0) call member_operators_window(seq, keys, obs_fwd_op_ens_handle)
+   ! precomputed types go to the backend, which has every member evaluate them, before the loop (the posterior
+   ! operators too with fo_hook_posterior).
+   if ((isprior .or. fo_hook_posterior()) .and. fo_hook_mode() > 0) &
+      call member_operators_window(seq, keys, obs_fwd_op_ens_handle, isprior)
 
    MY_OBSERVATIONS: do j = 1,  obs_fwd_op_ens_handle%my_num_vars
 
@@ -316,7 +318,7 @@ else ! distributed state
                                istatus, expected_obs, thiskey(1))
 
    end do MY_OBSERVATIONS
-   if (isprior .and. fo_hook_mode() > 0) call hook_fo_done()
+   if ((isprior .or. fo_hook_posterior()) .and. fo_hook_mode() > 0) call hook_fo_done()
 
 endif
 
@@ -556,13 +558,15 @@ end subroutine check_forward_operator_istatus
 !> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): this task's observations of obs_kind_nml's precomputed types as the
 !> fo hook's records (state_update_hook_mod), sent to the backend: sequence key, operator code (by the type's
 !> quantity, as les_da's member_fo.hpp), longitude and latitude (degrees), vertical, which_vert, type index, obs_def
-!> key, and 5 zeros the backend fills (the reflectivity floor, the ABI metadata). Every task, collectively.
+!> key, and 5 zeros the backend fills (the reflectivity floor, the ABI metadata). Every task, collectively; the
+!> members evaluate them on their priors, or (isprior false) on the analyses the push hook gave them.
 
-subroutine member_operators_window(seq, keys, obs_fwd_op_ens_handle)
+subroutine member_operators_window(seq, keys, obs_fwd_op_ens_handle, isprior)
 
 type(obs_sequence_type), intent(in) :: seq
 integer,                 intent(in) :: keys(:)
 type(ensemble_type),     intent(in) :: obs_fwd_op_ens_handle
+logical,                 intent(in) :: isprior
 
 real(c_double), allocatable :: records(:, :)
 real(r8)            :: loc(3)
@@ -583,8 +587,9 @@ do j = 1, obs_fwd_op_ens_handle%my_num_vars
    if (itype <= 0) cycle
    if (.not. use_ext_prior_this_type_of_obs(itype)) cycle
    code = member_operator_code(get_quantity_for_type_of_obs(itype))
-   ! The altimeters' operator (obs_def_altimeter_mod) is not an interpolation of their quantity (surface pressure).
-   if (index(get_name_for_type_of_obs(itype), 'ALTIMETER') > 0) code = 0
+   ! The altimeters' operator (obs_def_altimeter_mod: surface pressure and elevation to an altimeter setting) is not
+   ! an interpolation of their quantity: its own code (G6.3b).
+   if (index(get_name_for_type_of_obs(itype), 'ALTIMETER') > 0) code = 16
    if (code == 0) call error_handler(E_ERR, 'member_operators_window', 'the members have no operator for '// &
       trim(get_name_for_type_of_obs(itype))//' (use_precomputed_FOs_these_obs_types)', source)
    location = get_obs_def_location(obs_def)
@@ -600,7 +605,7 @@ do j = 1, obs_fwd_op_ens_handle%my_num_vars
    records(8, n) = real(get_obs_def_key(obs_def), r8)
 end do
 call destroy_obs(observation)
-call hook_fo_window(int(n, c_int), records)
+call hook_fo_window(int(n, c_int), records, merge(0_c_int, 1_c_int, isprior))
 deallocate(records)
 
 end subroutine member_operators_window
