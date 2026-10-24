@@ -37,7 +37,7 @@ use utilities_mod,         only : error_handler, E_ERR, E_MSG, E_DBG, E_ALLMSG, 
 use assim_model_mod,       only : static_init_assim_model, get_model_size,                    &
                                   end_assim_model,  get_state_meta_data, get_model_time_step
 
-use state_update_hook_mod, only : advance_hook_active, hook_advance, inflate_hook_active, hook_inflate, &
+use state_update_hook_mod, only : set_fo_inflation, advance_hook_active, hook_advance, inflate_hook_active, hook_inflate, &
                                   push_hook_active, hook_push
 use distribution_params_mod, only : NORMAL_DISTRIBUTION, BOUNDED_NORMAL_RH_DISTRIBUTION
 use iso_c_binding,         only : c_int, c_int64_t, c_double
@@ -896,6 +896,13 @@ AdvanceTime : do
 
    ! allocate() space for the prior qc copy
    call allocate_single_copy(obs_fwd_op_ens_handle, prior_qc_copy)
+
+   ! ailes (DATA_ASSIMILATION_PLAN.md §4.3.2 P2): the members' values get the prior inflation in observation space
+   if (do_ss_inflate(prior_inflate)) then
+      call set_fo_inflation(PRIOR_INF_COPY)
+   else
+      call set_fo_inflation(0)
+   endif
 
    call get_obs_ens_distrib_state(state_ens_handle, obs_fwd_op_ens_handle, &
            qc_ens_handle, seq, keys, obs_val_index, input_qc_index, &

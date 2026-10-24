@@ -78,7 +78,9 @@
 !>   fo_window     every task, before its operators: its observations of those types as records (sequence key,
 !>                 operator code, longitude and latitude in degrees, vertical, which_vert, type index, obs_def key,
 !>                 5 values the backend fills, the observation's time in DART seconds), which the backend has the
-!>                 members evaluate on their priors;
+!>                 members evaluate on their priors; for the prior, with this task's var-complete copies and the
+!>                 prior inflation's copy (set_fo_inflation; 0 without), with which the backend inflates the
+!>                 members' values (§4.3.2 P2: DART inflates the state before its own operators);
 !>   fo_get        per observation: the members' values (for DART's copy indices) and statuses (0 good);
 !>   fo_compare    mode 2: DART's own values and the members' for one observation (the backend's comparison);
 !>   fo_done       every task, after its operators.
@@ -111,7 +113,7 @@ public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook
           dart_set_advance_hook, advance_hook_active, hook_advance, &
           dart_set_inflate_hook, inflate_hook_active, hook_inflate, fo_hook_posterior, &
           dart_set_push_hook, push_hook_active, hook_push, &
-          dart_set_fgat_hook, fgat_hook_active, hook_fgat_window
+          dart_set_fgat_hook, fgat_hook_active, hook_fgat_window, set_fo_inflation, fo_inflation_copy
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -179,10 +181,11 @@ abstract interface
       real(c_double),     intent(in) :: lower(*), upper(*)
       real(c_double),     value      :: cutoff, vert_norm
    end subroutine envar_interface
-   subroutine fo_window_interface(n, records, posterior) bind(C)
-      import :: c_int, c_double
-      integer(c_int), value      :: n, posterior
-      real(c_double), intent(in) :: records(*)
+   subroutine fo_window_interface(n, records, posterior, my_num_vars, num_copies, copies, inflate_copy) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int),     value      :: n, posterior, num_copies, inflate_copy
+      integer(c_int64_t), value      :: my_num_vars
+      real(c_double),     intent(in) :: records(*), copies(*)
    end subroutine fo_window_interface
    subroutine push_interface(ens_size, my_num_vars, num_copies, copies) bind(C)
       import :: c_int, c_int64_t, c_double
@@ -261,6 +264,7 @@ procedure(fo_compare_interface),   pointer :: hook_fo_compare   => null()
 procedure(fo_done_interface),      pointer :: hook_fo_done      => null()
 integer :: fo_mode = 0
 logical :: fo_posterior = .false.
+integer :: fo_inflate_copy = 0
 procedure(push_interface),         pointer :: hook_push         => null()
 procedure(obs_all_interface),      pointer :: hook_obs_all      => null()
 procedure(run_batches_interface),  pointer :: hook_run_batches  => null()
@@ -429,6 +433,16 @@ end subroutine dart_set_fgat_hook
 logical function fgat_hook_active()
 fgat_hook_active = associated(hook_fgat_window)
 end function fgat_hook_active
+
+!> The prior inflation's copy for the members' values (§4.3.2 P2; filter, before the prior operators; 0: none).
+subroutine set_fo_inflation(copy)
+integer, intent(in) :: copy
+fo_inflate_copy = copy
+end subroutine set_fo_inflation
+
+integer function fo_inflation_copy()
+fo_inflation_copy = fo_inflate_copy
+end function fo_inflation_copy
 
 !> 0 without the members' forward operators, 1 with them, 2 comparing them with DART's own.
 integer function fo_hook_mode()
