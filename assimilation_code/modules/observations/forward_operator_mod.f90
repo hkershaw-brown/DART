@@ -13,7 +13,7 @@ module forward_operator_mod
 
 use types_mod,             only : r8, i8, missing_r8
 
-use time_manager_mod,      only : time_type
+use time_manager_mod,      only : time_type, get_time
 
 use utilities_mod,         only : error_handler, E_ERR
 
@@ -21,11 +21,12 @@ use mpi_utilities_mod,     only : my_task_id
 
 use obs_sequence_mod,      only : init_obs, destroy_obs, obs_sequence_type, &
                                   obs_type, get_obs_values, get_qc,         &
-                                  get_obs_def, get_obs_from_key
+                                  get_obs_def, get_obs_from_key, get_time_range_keys
 
 use obs_def_mod,           only : obs_def_type, get_obs_def_error_variance, &
                                   get_expected_obs_from_def_distrib_state,  &
-                                  get_obs_def_type_of_obs, get_obs_def_location, get_obs_def_key
+                                  get_obs_def_type_of_obs, get_obs_def_location, get_obs_def_key, &
+                                  get_obs_def_time
 
 use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_type_of_obs, &
                                   use_ext_prior_this_type_of_obs, get_quantity_for_type_of_obs, &
@@ -39,7 +40,8 @@ use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_typ
 
 use location_mod,          only : location_type, get_location, query_location
 
-use state_update_hook_mod, only : fo_hook_mode, hook_fo_window, hook_fo_done, fo_hook_posterior
+use state_update_hook_mod, only : fo_hook_mode, hook_fo_window, hook_fo_done, fo_hook_posterior, &
+                                  fgat_hook_active, hook_fgat_window
 use iso_c_binding,         only : c_int, c_double
 
 use ensemble_manager_mod,  only : ensemble_type, compute_copy_mean_var, &
@@ -64,9 +66,12 @@ implicit none
 
 private
 
-public :: get_obs_ens_distrib_state, get_expected_obs_distrib_state
+public :: get_obs_ens_distrib_state, get_expected_obs_distrib_state, member_operators_ahead
 
 character(len=*), parameter :: source = 'forward_operator_mod.f90'
+
+! ailes: the members' operator records (member_operator_record; les_da's member_fo::kRecord)
+integer, parameter :: MEMBER_RECORD = 14
 
 ! Module storage for writing error messages
 character(len=512) :: string1, string2
@@ -556,10 +561,9 @@ end subroutine check_forward_operator_istatus
 
 !------------------------------------------------------------------------------
 !> ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): this task's observations of obs_kind_nml's precomputed types as the
-!> fo hook's records (state_update_hook_mod), sent to the backend: sequence key, operator code (by the type's
-!> quantity, as les_da's member_fo.hpp), longitude and latitude (degrees), vertical, which_vert, type index, obs_def
-!> key, and 5 zeros the backend fills (the reflectivity floor, the ABI metadata). Every task, collectively; the
-!> members evaluate them on their priors, or (isprior false) on the analyses the push hook gave them.
+!> fo hook's records (state_update_hook_mod; member_operator_record), sent to the backend. Every task,
+!> collectively; the members evaluate them on their priors (or take the values they kept from their advance, §4.3.2),
+!> or (isprior false) on the analyses the push hook gave them.
 
 subroutine member_operators_window(seq, keys, obs_fwd_op_ens_handle, isprior)
 
@@ -569,46 +573,99 @@ type(ensemble_type),     intent(in) :: obs_fwd_op_ens_handle
 logical,                 intent(in) :: isprior
 
 real(c_double), allocatable :: records(:, :)
-real(r8)            :: loc(3)
-integer             :: j, n, key, itype, code
+integer             :: j, n
 type(obs_type)      :: observation
-type(obs_def_type)  :: obs_def
-type(location_type) :: location
 
 call init_obs(observation, 0, 0)
-allocate(records(13, max(obs_fwd_op_ens_handle%my_num_vars, 1)))
+allocate(records(MEMBER_RECORD, max(obs_fwd_op_ens_handle%my_num_vars, 1)))
 records = 0.0_r8
 n = 0
 do j = 1, obs_fwd_op_ens_handle%my_num_vars
-   key = keys(obs_fwd_op_ens_handle%my_vars(j))
-   call get_obs_from_key(seq, key, observation)
-   call get_obs_def(observation, obs_def)
-   itype = get_obs_def_type_of_obs(obs_def)
-   if (itype <= 0) cycle
-   if (.not. use_ext_prior_this_type_of_obs(itype)) cycle
-   code = member_operator_code(get_quantity_for_type_of_obs(itype))
-   ! The altimeters' operator (obs_def_altimeter_mod: surface pressure and elevation to an altimeter setting) is not
-   ! an interpolation of their quantity: its own code (G6.3b).
-   if (index(get_name_for_type_of_obs(itype), 'ALTIMETER') > 0) code = 16
-   if (code == 0) call error_handler(E_ERR, 'member_operators_window', 'the members have no operator for '// &
-      trim(get_name_for_type_of_obs(itype))//' (use_precomputed_FOs_these_obs_types)', source)
-   location = get_obs_def_location(obs_def)
-   loc = get_location(location)
-   n = n + 1
-   records(1, n) = real(key, r8)
-   records(2, n) = real(code, r8)
-   records(3, n) = loc(1)
-   records(4, n) = loc(2)
-   records(5, n) = loc(3)
-   records(6, n) = query_location(location, 'WHICH_VERT')
-   records(7, n) = real(itype, r8)
-   records(8, n) = real(get_obs_def_key(obs_def), r8)
+   if (member_operator_record(seq, keys(obs_fwd_op_ens_handle%my_vars(j)), observation, records(:, n + 1))) &
+      n = n + 1
 end do
 call destroy_obs(observation)
 call hook_fo_window(int(n, c_int), records, merge(0_c_int, 1_c_int, isprior))
 deallocate(records)
 
 end subroutine member_operators_window
+
+!------------------------------------------------------------------------------
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.3.2 P3): before the advance to the next window, task 0 sends the window's
+!> observations of the precomputed types (member_operators_window's records, all of them) to the members, which
+!> evaluate each at its own time during the advance (state_update_hook_mod's fgat_window). Every task calls it.
+
+subroutine member_operators_ahead(seq, key_bounds, num_obs_in_set)
+
+type(obs_sequence_type), intent(in) :: seq
+integer,                 intent(in) :: key_bounds(2), num_obs_in_set
+
+real(c_double), allocatable :: records(:, :)
+integer, allocatable :: keys(:)
+integer        :: j, n
+type(obs_type) :: observation
+
+if (.not. fgat_hook_active() .or. my_task_id() /= 0) return
+allocate(keys(max(num_obs_in_set, 1)), records(MEMBER_RECORD, max(num_obs_in_set, 1)))
+call get_time_range_keys(seq, key_bounds, num_obs_in_set, keys)
+call init_obs(observation, 0, 0)
+records = 0.0_r8
+n = 0
+do j = 1, num_obs_in_set
+   if (member_operator_record(seq, keys(j), observation, records(:, n + 1))) n = n + 1
+end do
+call destroy_obs(observation)
+call hook_fgat_window(int(n, c_int), records)
+deallocate(keys, records)
+
+end subroutine member_operators_ahead
+
+!------------------------------------------------------------------------------
+!> One observation's record for the members' operators (state_update_hook_mod's fo_window): sequence key, operator
+!> code (by the type's quantity, as les_da's member_fo.hpp), longitude and latitude (degrees), vertical,
+!> which_vert, type index, obs_def key, 5 zeros the backend fills (the reflectivity floor, the ABI metadata), and
+!> the observation's time (DART seconds). False, and no record, when its type is not precomputed.
+
+logical function member_operator_record(seq, key, observation, record)
+
+type(obs_sequence_type), intent(in)    :: seq
+integer,                 intent(in)    :: key
+type(obs_type),          intent(inout) :: observation
+real(c_double),          intent(out)   :: record(MEMBER_RECORD)
+
+real(r8)            :: loc(3)
+integer             :: itype, code, seconds, days
+type(obs_def_type)  :: obs_def
+type(location_type) :: location
+
+member_operator_record = .false.
+record = 0.0_r8
+call get_obs_from_key(seq, key, observation)
+call get_obs_def(observation, obs_def)
+itype = get_obs_def_type_of_obs(obs_def)
+if (itype <= 0) return
+if (.not. use_ext_prior_this_type_of_obs(itype)) return
+code = member_operator_code(get_quantity_for_type_of_obs(itype))
+! The altimeters' operator (obs_def_altimeter_mod: surface pressure and elevation to an altimeter setting) is not
+! an interpolation of their quantity: its own code (G6.3b).
+if (index(get_name_for_type_of_obs(itype), 'ALTIMETER') > 0) code = 16
+if (code == 0) call error_handler(E_ERR, 'member_operator_record', 'the members have no operator for '// &
+   trim(get_name_for_type_of_obs(itype))//' (use_precomputed_FOs_these_obs_types)', source)
+location = get_obs_def_location(obs_def)
+loc = get_location(location)
+call get_time(get_obs_def_time(obs_def), seconds, days)
+record(1) = real(key, r8)
+record(2) = real(code, r8)
+record(3) = loc(1)
+record(4) = loc(2)
+record(5) = loc(3)
+record(6) = query_location(location, 'WHICH_VERT')
+record(7) = real(itype, r8)
+record(8) = real(get_obs_def_key(obs_def), r8)
+record(14) = real(days, r8) * 86400.0_r8 + real(seconds, r8)
+member_operator_record = .true.
+
+end function member_operator_record
 
 !> The members' operator for a quantity (les_da's member_fo.hpp codes; 0: none).
 integer function member_operator_code(qty)

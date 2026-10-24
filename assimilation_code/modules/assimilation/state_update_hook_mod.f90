@@ -77,7 +77,8 @@
 !>
 !>   fo_window     every task, before its operators: its observations of those types as records (sequence key,
 !>                 operator code, longitude and latitude in degrees, vertical, which_vert, type index, obs_def key,
-!>                 then 5 values the backend fills), which the backend has the members evaluate on their priors;
+!>                 5 values the backend fills, the observation's time in DART seconds), which the backend has the
+!>                 members evaluate on their priors;
 !>   fo_get        per observation: the members' values (for DART's copy indices) and statuses (0 good);
 !>   fo_compare    mode 2: DART's own values and the members' for one observation (the backend's comparison);
 !>   fo_done       every task, after its operators.
@@ -88,6 +89,12 @@
 !>
 !>   push          every task, before the posterior operators: this task's var-complete copies (the analyses),
 !>                 which the backend sends the members now, so that the next advance sends none.
+!>
+!> Each observation at its own time (DATA_ASSIMILATION_PLAN.md §4.3.2 P3; dart_set_fgat_hook): move_ahead's windows
+!> end at the analysis time, (T - assimilation period, T], and before each advance
+!>
+!>   fgat_window   task 0: the next window's records of the precomputed types (as fo_window's), which the backend
+!>                 sends the members, to evaluate each at its own time during the advance.
 
 module state_update_hook_mod
 
@@ -103,7 +110,8 @@ public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook
           dart_set_batch_device_hook, batch_device_mode, hook_obs_all, hook_run_batches, &
           dart_set_advance_hook, advance_hook_active, hook_advance, &
           dart_set_inflate_hook, inflate_hook_active, hook_inflate, fo_hook_posterior, &
-          dart_set_push_hook, push_hook_active, hook_push
+          dart_set_push_hook, push_hook_active, hook_push, &
+          dart_set_fgat_hook, fgat_hook_active, hook_fgat_window
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -220,6 +228,11 @@ abstract interface
       integer(c_int64_t), value         :: my_num_vars
       real(c_double),     intent(inout) :: copies(*)
    end subroutine advance_interface
+   subroutine fgat_window_interface(n, records) bind(C)
+      import :: c_int, c_double
+      integer(c_int), value      :: n
+      real(c_double), intent(in) :: records(*)
+   end subroutine fgat_window_interface
 end interface
 
 !> A batch record (update_batch): the observation's global index, whether it is assimilated (its probit
@@ -253,6 +266,7 @@ procedure(obs_all_interface),      pointer :: hook_obs_all      => null()
 procedure(run_batches_interface),  pointer :: hook_run_batches  => null()
 integer :: device_mode = 0
 procedure(advance_interface),      pointer :: hook_advance      => null()
+procedure(fgat_window_interface),  pointer :: hook_fgat_window  => null()
 procedure(inflate_interface),      pointer :: hook_inflate      => null()
 
 contains
@@ -400,6 +414,21 @@ end subroutine dart_set_push_hook
 logical function push_hook_active()
 push_hook_active = associated(hook_push)
 end function push_hook_active
+
+!> Register the members' operators at the observations' own times (§4.3.2 P3; a null pointer unregisters them):
+!> windows that end at the analysis time, and the next window's records before each advance.
+subroutine dart_set_fgat_hook(window) bind(C, name='dart_set_fgat_hook')
+type(c_funptr), value :: window
+if (c_associated(window)) then
+   call c_f_procpointer(window, hook_fgat_window)
+else
+   hook_fgat_window => null()
+endif
+end subroutine dart_set_fgat_hook
+
+logical function fgat_hook_active()
+fgat_hook_active = associated(hook_fgat_window)
+end function fgat_hook_active
 
 !> 0 without the members' forward operators, 1 with them, 2 comparing them with DART's own.
 integer function fo_hook_mode()
