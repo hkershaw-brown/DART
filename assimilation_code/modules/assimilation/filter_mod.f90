@@ -37,7 +37,8 @@ use utilities_mod,         only : error_handler, E_ERR, E_MSG, E_DBG,           
 use assim_model_mod,       only : static_init_assim_model, get_model_size,                    &
                                   end_assim_model,  get_state_meta_data, get_model_time_step
 
-use state_update_hook_mod, only : advance_hook_active, hook_advance, inflate_hook_active, hook_inflate
+use state_update_hook_mod, only : advance_hook_active, hook_advance, inflate_hook_active, hook_inflate, &
+                                  push_hook_active, hook_push
 use distribution_params_mod, only : NORMAL_DISTRIBUTION, BOUNDED_NORMAL_RH_DISTRIBUTION
 use iso_c_binding,         only : c_int, c_int64_t, c_double
 use adaptive_inflate_mod,  only : deterministic_inflate
@@ -1015,6 +1016,11 @@ AdvanceTime : do
       call trace_message('After  posterior inflation applied to state')
 
    endif
+
+   ! ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.3b): the analyses to the members now, for their posterior operators
+   ! (and the next advance then sends none)
+   if (push_hook_active()) call hook_push(int(ens_size, c_int), int(state_ens_handle%my_num_vars, c_int64_t), &
+      int(state_ens_handle%num_copies, c_int), state_ens_handle%copies)
 
    ! this block recomputes the expected obs values for the obs_seq.final file
 

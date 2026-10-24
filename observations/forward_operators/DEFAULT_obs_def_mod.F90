@@ -65,7 +65,7 @@ use          obs_kind_mod, only : assimilate_this_type_of_obs, &
                                   use_ext_prior_this_type_of_obs
 use  ensemble_manager_mod, only : ensemble_type
 use obs_def_utilities_mod, only : track_status, set_debug_fwd_op
-use state_update_hook_mod, only : fo_hook_mode, hook_fo_get, hook_fo_compare
+use state_update_hook_mod, only : fo_hook_mode, hook_fo_get, hook_fo_compare, fo_hook_posterior
 use         iso_c_binding, only : c_int, c_double
 
 !----------------------------------------------------------------------
@@ -546,7 +546,8 @@ if(assimilate_this_ob .or. evaluate_this_ob) then
 
    ! ailes (DATA_ASSIMILATION_PLAN.md §4.3.1 P1): with state_update_hook_mod's fo hook, the precomputed types'
    ! prior values are the members' own operators on their priors (forward_operator_mod's window), and the
-   ! posterior values DART's (mode 1); mode 2 computes DART's own and compares them with the members'.
+   ! posterior values DART's (mode 1); mode 2 computes DART's own and compares them with the members'. With
+   ! fo_hook_posterior (§5.2.2 G6.3b) the posterior values go the same way, from the members' analyses.
    member_mode = 0
    if (use_precomputed_FO) member_mode = fo_hook_mode()
    if (member_mode > 0) then
@@ -557,7 +558,7 @@ if(assimilate_this_ob .or. evaluate_this_ob) then
    ! the prior forward operator values then we can use them or not, but
    ! if we use them there is no way to compute a consistent posterior.
    ! so the posteriors are always marked as 'failed forward operator'.
-   if (member_mode == 1 .and. isprior) then
+   if (member_mode == 1 .and. (isprior .or. fo_hook_posterior())) then
       call hook_fo_get(int(key, c_int), int(ens_size, c_int), copies, member_values, member_status)
       expected_obs = real(member_values, r8)
       istatus      = int(member_status)
@@ -627,7 +628,7 @@ if(assimilate_this_ob .or. evaluate_this_ob) then
                'Attempt to evaluate or assimilate undefined obs_kind type.', &
                 source, revision, revdate)
       end select
-      if (member_mode == 2 .and. isprior) then
+      if (member_mode == 2 .and. (isprior .or. fo_hook_posterior())) then
          call hook_fo_get(int(key, c_int), int(ens_size, c_int), copies, member_values, member_status)
          call hook_fo_compare(int(obs_kind_ind, c_int), int(ens_size, c_int), real(expected_obs, c_double), &
                               int(istatus, c_int), member_values, member_status)

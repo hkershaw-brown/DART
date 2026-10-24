@@ -83,7 +83,11 @@
 !>   fo_done       every task, after its operators.
 !>
 !> mode 1: the members' values replace DART's operators for the prior; 2: DART computes and keeps its own (the
-!> P1 gate). Posterior operators are DART's own.
+!> P1 gate). With posterior (§5.2.2 G6.3b, after the push hook has given the members their analyses) the posterior
+!> operators go the same way; without it they are DART's own.
+!>
+!>   push          every task, before the posterior operators: this task's var-complete copies (the analyses),
+!>                 which the backend sends the members now, so that the next advance sends none.
 
 module state_update_hook_mod
 
@@ -98,7 +102,8 @@ public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook
           dart_set_fo_hook, fo_hook_mode, hook_fo_window, hook_fo_get, hook_fo_compare, hook_fo_done, &
           dart_set_batch_device_hook, batch_device_mode, hook_obs_all, hook_run_batches, &
           dart_set_advance_hook, advance_hook_active, hook_advance, &
-          dart_set_inflate_hook, inflate_hook_active, hook_inflate
+          dart_set_inflate_hook, inflate_hook_active, hook_inflate, fo_hook_posterior, &
+          dart_set_push_hook, push_hook_active, hook_push
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -166,11 +171,17 @@ abstract interface
       real(c_double),     intent(in) :: lower(*), upper(*)
       real(c_double),     value      :: cutoff, vert_norm
    end subroutine envar_interface
-   subroutine fo_window_interface(n, records) bind(C)
+   subroutine fo_window_interface(n, records, posterior) bind(C)
       import :: c_int, c_double
-      integer(c_int), value      :: n
+      integer(c_int), value      :: n, posterior
       real(c_double), intent(in) :: records(*)
    end subroutine fo_window_interface
+   subroutine push_interface(ens_size, my_num_vars, num_copies, copies) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int),     value      :: ens_size, num_copies
+      integer(c_int64_t), value      :: my_num_vars
+      real(c_double),     intent(in) :: copies(*)
+   end subroutine push_interface
    subroutine fo_get_interface(key, ens_size, copies, values, status) bind(C)
       import :: c_int, c_double
       integer(c_int), value       :: key, ens_size
@@ -236,6 +247,8 @@ procedure(fo_get_interface),       pointer :: hook_fo_get       => null()
 procedure(fo_compare_interface),   pointer :: hook_fo_compare   => null()
 procedure(fo_done_interface),      pointer :: hook_fo_done      => null()
 integer :: fo_mode = 0
+logical :: fo_posterior = .false.
+procedure(push_interface),         pointer :: hook_push         => null()
 procedure(obs_all_interface),      pointer :: hook_obs_all      => null()
 procedure(run_batches_interface),  pointer :: hook_run_batches  => null()
 integer :: device_mode = 0
@@ -346,10 +359,11 @@ logical function envar_hook_active()
 envar_hook_active = associated(hook_envar)
 end function envar_hook_active
 
-!> Register the members' forward operators (null pointers or mode 0 unregister them).
-subroutine dart_set_fo_hook(window, get, compare, done, mode) bind(C, name='dart_set_fo_hook')
+!> Register the members' forward operators (null pointers or mode 0 unregister them); posterior 1: the posterior
+!> operators too (G6.3b, with the push hook).
+subroutine dart_set_fo_hook(window, get, compare, done, mode, posterior) bind(C, name='dart_set_fo_hook')
 type(c_funptr), value :: window, get, compare, done
-integer(c_int), value :: mode
+integer(c_int), value :: mode, posterior
 if (c_associated(window) .and. c_associated(get) .and. c_associated(compare) .and. c_associated(done) .and. &
     mode > 0) then
    call c_f_procpointer(window,  hook_fo_window)
@@ -357,14 +371,35 @@ if (c_associated(window) .and. c_associated(get) .and. c_associated(compare) .an
    call c_f_procpointer(compare, hook_fo_compare)
    call c_f_procpointer(done,    hook_fo_done)
    fo_mode = mode
+   fo_posterior = posterior /= 0
 else
    hook_fo_window  => null()
    hook_fo_get     => null()
    hook_fo_compare => null()
    hook_fo_done    => null()
    fo_mode = 0
+   fo_posterior = .false.
 endif
 end subroutine dart_set_fo_hook
+
+!> Whether the members' operators serve the posterior operators too.
+logical function fo_hook_posterior()
+fo_hook_posterior = fo_mode > 0 .and. fo_posterior
+end function fo_hook_posterior
+
+!> Register the analyses' push to the members (G6.3b; a null pointer unregisters it).
+subroutine dart_set_push_hook(push) bind(C, name='dart_set_push_hook')
+type(c_funptr), value :: push
+if (c_associated(push)) then
+   call c_f_procpointer(push, hook_push)
+else
+   hook_push => null()
+endif
+end subroutine dart_set_push_hook
+
+logical function push_hook_active()
+push_hook_active = associated(hook_push)
+end function push_hook_active
 
 !> 0 without the members' forward operators, 1 with them, 2 comparing them with DART's own.
 integer function fo_hook_mode()
