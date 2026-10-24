@@ -670,8 +670,9 @@ end subroutine member_operators_ahead
 !------------------------------------------------------------------------------
 !> One observation's record for the members' operators (state_update_hook_mod's fo_window): sequence key, operator
 !> code (by the type's quantity, as les_da's member_fo.hpp), longitude and latitude (degrees), vertical,
-!> which_vert, type index, obs_def key, 5 zeros the backend fills (the reflectivity floor, the ABI metadata), and
-!> the observation's time (DART seconds). False, and no record, when its type is not precomputed.
+!> which_vert, type index, obs_def key, 5 zeros the backend fills (the reflectivity floor, a radial velocity's beam
+!> and microphysics_type, the ABI metadata), and the observation's time (DART seconds). False, and no record, when
+!> its type is not precomputed.
 
 logical function member_operator_record(seq, key, observation, record)
 
@@ -694,8 +695,10 @@ if (itype <= 0) return
 if (.not. use_ext_prior_this_type_of_obs(itype)) return
 code = member_operator_code(get_quantity_for_type_of_obs(itype))
 ! The altimeters' operator (obs_def_altimeter_mod: surface pressure and elevation to an altimeter setting) is not
-! an interpolation of their quantity: its own code (G6.3b).
+! an interpolation of their quantity: its own code (G6.3b). Nor is the radial velocity's (obs_def_radar_mod, of
+! QTY_VELOCITY: the beam's component of the wind less the fall speed; DATA_ASSIMILATION_PLAN.md §4.5).
 if (index(get_name_for_type_of_obs(itype), 'ALTIMETER') > 0) code = 16
+if (get_name_for_type_of_obs(itype) == 'DOPPLER_RADIAL_VELOCITY') code = 21
 if (code == 0) call error_handler(E_ERR, 'member_operator_record', 'the members have no operator for '// &
    trim(get_name_for_type_of_obs(itype))//' (use_precomputed_FOs_these_obs_types)', source)
 location = get_obs_def_location(obs_def)

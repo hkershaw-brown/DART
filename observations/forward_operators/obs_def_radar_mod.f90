@@ -127,7 +127,7 @@ private
 public :: read_radar_ref, get_expected_radar_ref,                          &
           read_radial_vel, write_radial_vel, interactive_radial_vel,       &
           get_expected_radial_vel, get_obs_def_radial_vel, set_radial_vel, &
-          get_expected_fall_velocity, ailes_radar_floor
+          get_expected_fall_velocity, ailes_radar_floor, ailes_radial_vel_metadata
 
 ! version controlled file description for error handling, do not edit
 character(len=256), parameter :: source   = &
@@ -1217,6 +1217,22 @@ limit  = reflectivity_limit_fwd_op
 lowest = lowest_reflectivity_fwd_op
 
 end subroutine ailes_radar_floor
+
+!----------------------------------------------------------------------
+!> ailes (DATA_ASSIMILATION_PLAN.md §4.5): a radial velocity's beam direction (its key's, as get_expected_radial_vel
+!> reads it) and the namelist's microphysics_type (the fall speed's source), for the members' operators.
+
+subroutine ailes_radial_vel_metadata(velkey, direction, mtype) bind(C, name='ailes_radial_vel_metadata')
+integer(c_int), value       :: velkey
+real(c_double), intent(out) :: direction(3)
+integer(c_int), intent(out) :: mtype
+
+if ( .not. module_initialized ) call initialize_module
+call velkey_out_of_range(int(velkey))
+direction = radial_vel_data(velkey)%beam_direction
+mtype     = microphysics_type
+
+end subroutine ailes_radial_vel_metadata
 
 !----------------------------------------------------------------------
 !----------------------------------------------------------------------
