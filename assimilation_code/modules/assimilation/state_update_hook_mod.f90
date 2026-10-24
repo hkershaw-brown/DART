@@ -53,6 +53,10 @@
 !>                 observation's prior, with no record exchange. Mode 2 keeps the loop, and the backend checks the
 !>                 records' increments against its own.
 !>
+!> The prior inflation on the backend (§5.2.2 G6.3a; dart_set_inflate_hook): filter_ensemble_inflate hands it this
+!> task's copies, each element's quantity and each quantity's inflation distribution (QCEFF's probit_inflation),
+!> and gets the members back inflated as its own loop does them (deterministic, not RTPS, one group).
+!>
 !> The advance without transposes (§5.2.2 G6.2; dart_set_advance_hook): filter's model advance hands the backend
 !> this task's var-complete copies (DART's round-robin elements), which it exchanges directly with the members
 !> (each member's analysis slices out, its prior slices back), instead of all_copies_to_all_vars, advance_state
@@ -93,7 +97,8 @@ public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook
           dart_set_envar_hook, envar_hook_active, hook_envar, &
           dart_set_fo_hook, fo_hook_mode, hook_fo_window, hook_fo_get, hook_fo_compare, hook_fo_done, &
           dart_set_batch_device_hook, batch_device_mode, hook_obs_all, hook_run_batches, &
-          dart_set_advance_hook, advance_hook_active, hook_advance
+          dart_set_advance_hook, advance_hook_active, hook_advance, &
+          dart_set_inflate_hook, inflate_hook_active, hook_inflate
 
 abstract interface
    subroutine begin_interface(ens_size, n, copies, inf_mean, inf_sd, ss_base, lon, lat, vloc, which_vert, kind, &
@@ -189,6 +194,15 @@ abstract interface
    end subroutine obs_all_interface
    subroutine run_batches_interface() bind(C)
    end subroutine run_batches_interface
+   subroutine inflate_interface(ens_size, my_num_vars, num_copies, copies, inflate_copy, kind, num_qty, qty_dist, &
+                                qty_lower, qty_upper, allow_missing) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int),     value         :: ens_size, num_copies, inflate_copy, num_qty, allow_missing
+      integer(c_int64_t), value         :: my_num_vars
+      real(c_double),     intent(inout) :: copies(*)
+      integer(c_int),     intent(in)    :: kind(*), qty_dist(*)
+      real(c_double),     intent(in)    :: qty_lower(*), qty_upper(*)
+   end subroutine inflate_interface
    subroutine advance_interface(ens_size, my_num_vars, num_copies, copies, target_days, target_seconds) bind(C)
       import :: c_int, c_int64_t, c_double
       integer(c_int),     value         :: ens_size, num_copies, target_days, target_seconds
@@ -226,6 +240,7 @@ procedure(obs_all_interface),      pointer :: hook_obs_all      => null()
 procedure(run_batches_interface),  pointer :: hook_run_batches  => null()
 integer :: device_mode = 0
 procedure(advance_interface),      pointer :: hook_advance      => null()
+procedure(inflate_interface),      pointer :: hook_inflate      => null()
 
 contains
 
@@ -302,6 +317,20 @@ end subroutine dart_set_advance_hook
 logical function advance_hook_active()
 advance_hook_active = associated(hook_advance)
 end function advance_hook_active
+
+!> Register the prior inflation on the backend (G6.3a; a null pointer unregisters it).
+subroutine dart_set_inflate_hook(inflate) bind(C, name='dart_set_inflate_hook')
+type(c_funptr), value :: inflate
+if (c_associated(inflate)) then
+   call c_f_procpointer(inflate, hook_inflate)
+else
+   hook_inflate => null()
+endif
+end subroutine dart_set_inflate_hook
+
+logical function inflate_hook_active()
+inflate_hook_active = associated(hook_inflate)
+end function inflate_hook_active
 
 !> Register the backend's ensemble-variational centre (a null pointer unregisters it).
 subroutine dart_set_envar_hook(envar) bind(C, name='dart_set_envar_hook')
