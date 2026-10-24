@@ -87,7 +87,7 @@ use direct_netcdf_mod,     only : finalize_single_file_io, write_augmented_state
 
 use state_structure_mod,   only : get_num_domains
 
-use forward_operator_mod,  only : get_obs_ens_distrib_state
+use forward_operator_mod,  only : get_obs_ens_distrib_state, member_operators_ahead
 
 use quality_control_mod,   only : initialize_qc
 
@@ -740,6 +740,10 @@ AdvanceTime : do
 
    ! if model state data not at required time, advance model
    if (curr_ens_time /= next_ens_time) then
+
+      ! ailes (DATA_ASSIMILATION_PLAN.md §4.3.2 P3): the members get the window's observations of the precomputed
+      ! types before they advance, to evaluate each at its own time
+      call member_operators_ahead(seq, key_bounds, num_obs_in_set)
 
       ! we are going to advance the model - make sure we're doing single file output
       if (.not. has_cycling) then

@@ -26,6 +26,7 @@ use advance_member_mod,   only : set_advancing_member
 use mpi_utilities_mod,    only : my_task_id, task_sync, block_task, &
                                  sum_across_tasks, shell_execute, my_task_id
 use io_filenames_mod,     only : file_info_type
+use state_update_hook_mod, only : fgat_hook_active
 
 implicit none
 private
@@ -181,6 +182,21 @@ endif
 ! Figure out what time to advance the model to.
 
 ! More control over time window use of observations would come in here
+if (fgat_hook_active()) then
+   ! ailes (DATA_ASSIMILATION_PLAN.md §4.3.2 P3): the window ends at the analysis time, the first model time at or
+   ! after the next observation: (time2 - delta_time, time2], so that the members have run through every
+   ! observation's time when DART analyses.
+   time2 = ens_time
+   do while (time2 < next_time)
+      time2 = time2 + delta_time
+   end do
+   if (delta_time > time2) then
+      start_time = set_time(0, 0)
+   else
+      start_time = time2 - delta_time + set_time(1, 0)
+   endif
+   end_time = time2
+else
 time2 = get_closest_state_time_to(ens_time, next_time)
 
 ! WATCH OUT FOR USING BOUNDARY TIME OBS TWICE; add one second to bottom time
@@ -191,6 +207,7 @@ else
    start_time = time2 - delta_time / 2 + set_time(1, 0)
 endif
 end_time = time2 + delta_time / 2
+endif
 
 ! Output very brief current start and end time at the message level
 if (print_trace_details == 0) then
