@@ -38,7 +38,7 @@ use assim_model_mod,       only : static_init_assim_model, get_model_size,      
                                   end_assim_model,  get_state_meta_data, get_model_time_step
 
 use state_update_hook_mod, only : set_fo_inflation, advance_hook_active, hook_advance, inflate_hook_active, hook_inflate, &
-                                  push_hook_active, hook_push
+                                  push_hook_active, hook_push, input_hook_active, hook_input
 use distribution_params_mod, only : NORMAL_DISTRIBUTION, BOUNDED_NORMAL_RH_DISTRIBUTION
 use iso_c_binding,         only : c_int, c_int64_t, c_double
 use adaptive_inflate_mod,  only : deterministic_inflate
@@ -586,6 +586,9 @@ call set_inflation_sd_copy(   post_inflate,  POST_INF_SD_COPY )
 
 call read_state(state_ens_handle, file_info_input, read_time_from_file, time1, &
                 prior_inflate, post_inflate, perturb_from_single_instance)
+
+! ailes: the members' initial states from the members themselves (the input hook), none from the input file
+if (input_hook_active()) call ailes_input(state_ens_handle, ens_size)
 
 ! This must be after read_state
 call get_minmax_task_zero(prior_inflate, state_ens_handle, PRIOR_INF_COPY, PRIOR_INF_SD_COPY)
@@ -1727,6 +1730,45 @@ endif
 end subroutine ailes_inflate
 
 !-----------------------------------------------------------
+!> ailes: the hooks' layout, DART's round-robin elements (element i on task mod(i - 1, tasks)).
+
+subroutine ailes_check_layout(ens_handle, caller, hook)
+
+type(ensemble_type), intent(in) :: ens_handle
+character(len=*),    intent(in) :: caller, hook
+
+integer(i8) :: j
+
+do j = 1, ens_handle%my_num_vars
+   if (ens_handle%my_vars(j) /= int(ens_handle%my_pe, i8) + 1_i8 + (j - 1_i8) * int(task_count(), i8)) &
+      call error_handler(E_ERR, caller, 'the '//hook//' hook needs DART''s round-robin elements', source)
+end do
+if (map_pe_to_task(ens_handle, ens_handle%my_pe) /= my_task_id()) &
+   call error_handler(E_ERR, caller, 'the '//hook//' hook needs pe and task numbers equal', source)
+
+end subroutine ailes_check_layout
+
+!-----------------------------------------------------------
+!> ailes: the initial ensemble from the members (state_update_hook_mod's input hook). set_input_file_info had
+!> read_state read none of the members' copies from the input file (only the time, and any inflation copies); this
+!> task's var-complete copies (DART's round-robin elements) go to the backend, which fills each member's copy from
+!> that member's own initial state: the values the file would have held.
+
+subroutine ailes_input(ens_handle, ens_size)
+
+type(ensemble_type), intent(inout) :: ens_handle
+integer,             intent(in)    :: ens_size
+
+if (perturb_from_single_instance) &
+   call error_handler(E_ERR, 'ailes_input', 'the input hook gives every member: no perturb_from_single_instance', &
+      source)
+call ailes_check_layout(ens_handle, 'ailes_input', 'input')
+call hook_input(int(ens_size, c_int), int(ens_handle%my_num_vars, c_int64_t), int(ens_handle%num_copies, c_int), &
+   ens_handle%copies)
+
+end subroutine ailes_input
+
+!-----------------------------------------------------------
 !> ailes (DATA_ASSIMILATION_PLAN.md §5.2.2 G6.2): the model advance without transposes. This task's var-complete
 !> copies (DART's round-robin elements: element i on task mod(i - 1, tasks)) go to the backend (state_update_hook_mod's
 !> advance), which exchanges each member's slice with that member's server directly: the analyses out, the priors
@@ -1741,16 +1783,11 @@ integer,             intent(in)    :: ens_size
 type(time_type),     intent(in)    :: target_time
 
 integer       :: i, days, seconds
-integer(i8)   :: j, ahead, step
+integer(i8)   :: ahead, step
 logical, save :: checked = .false.
 
 if (.not. checked) then
-   do j = 1, ens_handle%my_num_vars
-      if (ens_handle%my_vars(j) /= int(ens_handle%my_pe, i8) + 1_i8 + (j - 1_i8) * int(task_count(), i8)) &
-         call error_handler(E_ERR, 'ailes_advance', 'the advance hook needs DART''s round-robin elements', source)
-   end do
-   if (map_pe_to_task(ens_handle, ens_handle%my_pe) /= my_task_id()) &
-      call error_handler(E_ERR, 'ailes_advance', 'the advance hook needs pe and task numbers equal', source)
+   call ailes_check_layout(ens_handle, 'ailes_advance', 'advance')
    checked = .true.
 endif
 do i = 1, ens_handle%my_num_copies
@@ -2587,7 +2624,7 @@ if ( perturb_from_single_instance ) then
    call set_io_copy_flag(file_info, STAGE_COPIES(MEM_START), READ_COPY)
    !>@todo know whether we are perturbing or not
    !#! call set_perturb_members(file_info, MEM_START, num_ens)
-else
+else if ( .not. input_hook_active() ) then  ! ailes: with the input hook the members come from ailes_input
    call set_io_copy_flag(file_info, STAGE_COPIES(MEM_START), STAGE_COPIES(MEM_START)+num_ens-1, READ_COPY)
 endif
 

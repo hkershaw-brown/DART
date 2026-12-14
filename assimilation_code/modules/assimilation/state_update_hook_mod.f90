@@ -92,6 +92,11 @@
 !>   push          every task, before the posterior operators: this task's var-complete copies (the analyses),
 !>                 which the backend sends the members now, so that the next advance sends none.
 !>
+!> The initial ensemble from the members (dart_set_input_hook): filter reads none of the members' copies from its
+!> input file (the time and any inflation copies still come from there), and right after read_state hands the
+!> backend this task's var-complete copies (DART's round-robin elements), whose members it fills from the members'
+!> own initial states (each member's slice of this task's elements), instead of the file's.
+!>
 !> Each observation at its own time (DATA_ASSIMILATION_PLAN.md §4.3.2 P3; dart_set_fgat_hook): move_ahead's windows
 !> end at the analysis time, (T - assimilation period, T], and before each advance
 !>
@@ -113,6 +118,7 @@ public :: dart_set_state_update_hook, state_update_hook_active, hook_begin, hook
           dart_set_advance_hook, advance_hook_active, hook_advance, &
           dart_set_inflate_hook, inflate_hook_active, hook_inflate, fo_hook_posterior, &
           dart_set_push_hook, push_hook_active, hook_push, &
+          dart_set_input_hook, input_hook_active, hook_input, &
           dart_set_fgat_hook, fgat_hook_active, hook_fgat_window, set_fo_inflation, fo_inflation_copy
 
 abstract interface
@@ -193,6 +199,12 @@ abstract interface
       integer(c_int64_t), value      :: my_num_vars
       real(c_double),     intent(in) :: copies(*)
    end subroutine push_interface
+   subroutine input_interface(ens_size, my_num_vars, num_copies, copies) bind(C)
+      import :: c_int, c_int64_t, c_double
+      integer(c_int),     value         :: ens_size, num_copies
+      integer(c_int64_t), value         :: my_num_vars
+      real(c_double),     intent(inout) :: copies(*)
+   end subroutine input_interface
    subroutine fo_get_interface(key, ens_size, copies, values, status) bind(C)
       import :: c_int, c_double
       integer(c_int), value       :: key, ens_size
@@ -266,6 +278,7 @@ integer :: fo_mode = 0
 logical :: fo_posterior = .false.
 integer :: fo_inflate_copy = 0
 procedure(push_interface),         pointer :: hook_push         => null()
+procedure(input_interface),        pointer :: hook_input        => null()
 procedure(obs_all_interface),      pointer :: hook_obs_all      => null()
 procedure(run_batches_interface),  pointer :: hook_run_batches  => null()
 integer :: device_mode = 0
@@ -418,6 +431,21 @@ end subroutine dart_set_push_hook
 logical function push_hook_active()
 push_hook_active = associated(hook_push)
 end function push_hook_active
+
+!> Register the initial ensemble's members from the members themselves instead of the input file (a null pointer
+!> unregisters it).
+subroutine dart_set_input_hook(input) bind(C, name='dart_set_input_hook')
+type(c_funptr), value :: input
+if (c_associated(input)) then
+   call c_f_procpointer(input, hook_input)
+else
+   hook_input => null()
+endif
+end subroutine dart_set_input_hook
+
+logical function input_hook_active()
+input_hook_active = associated(hook_input)
+end function input_hook_active
 
 !> Register the members' operators at the observations' own times (§4.3.2 P3; a null pointer unregisters them):
 !> windows that end at the analysis time, and the next window's records before each advance.
