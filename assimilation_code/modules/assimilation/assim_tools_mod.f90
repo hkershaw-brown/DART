@@ -45,8 +45,7 @@ use         location_mod, only : location_type, get_close_type, query_location, 
                                  set_vertical, has_vertical_choice, get_close_init,       &
                                  get_vertical_localization_coord, get_close_destroy,      &
                                  set_vertical_localization_coord, get_location, set_location, &
-                                 get_dist, VERTISLEVEL, VERTISPRESSURE, VERTISHEIGHT,     &
-                                 VERTISSCALEHEIGHT
+                                 get_dist, LocationName
 
 use state_update_hook_mod, only : state_update_hook_active, hook_begin, hook_update, hook_finish, &
                                   batch_hook_active, hook_obs_begin, hook_schedule, hook_get_obs, &
@@ -141,6 +140,11 @@ real(r8), allocatable  :: exp_true_correl(:), alpha(:)
 real(r8), allocatable  :: obs_impact_table(:,:)
 
 character(len=*), parameter :: source = 'assim_tools_mod.f90'
+
+! threed_sphere's VERTISHEIGHT, for the envar hook's height normalization. Not imported, so that this module still
+! builds with every location module (threed_cartesian's VERTISHEIGHT is 1, oned has none); the hooks run only with
+! threed_sphere (filter_assim checks LocationName).
+integer, parameter :: SPHERE_VERTISHEIGHT = 3
 
 !============================================================================
 
@@ -732,6 +736,10 @@ if (hooked) then
       call error_handler(E_ERR, 'filter_assim:', &
          'the state update hook needs one group, Gaspari-Cohn localization, no obs impact table, '// &
          'no sampling error correction, no adaptive localization and probit_transform_nml defaults', source)
+   ! The backends compute threed_sphere's distances themselves.
+   if (trim(LocationName) /= 'loc3Dsphere') &
+      call error_handler(E_ERR, 'filter_assim:', &
+         'the state update hook needs the threed_sphere location module, not '//trim(LocationName), source)
    ! Each quantity's distribution (normal or bounded normal rank histogram), by its index.
    hook_num_qty = 1
    if (my_num_state > 0) hook_num_qty = maxval(my_state_kind) + 1
@@ -875,8 +883,8 @@ if (hook_batches) then
             if (cutoff_list(base_obs_type) /= cutoff) cycle
             envar_unit = get_obs_def_location(obs_def)
             envar_zero = envar_unit
-            call set_vertical(envar_unit, 1.0_r8, VERTISHEIGHT)
-            call set_vertical(envar_zero, 0.0_r8, VERTISHEIGHT)
+            call set_vertical(envar_unit, 1.0_r8, SPHERE_VERTISHEIGHT)
+            call set_vertical(envar_zero, 0.0_r8, SPHERE_VERTISHEIGHT)
             if (get_dist(envar_unit, envar_zero, base_obs_type) > 0.0_r8) &
                envar_vert_norm = 1.0_r8 / get_dist(envar_unit, envar_zero, base_obs_type)
             exit

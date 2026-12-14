@@ -1649,6 +1649,7 @@ real(r8), allocatable :: saved(:, :), worst(:), probit_ens(:)
 integer(i8), allocatable :: differ(:), count(:)
 real(r8) :: probit_mean
 type(distribution_params_type) :: params
+type(location_type) :: meta_loc
 
 if (grp_bot /= 1 .or. grp_top /= ens_size .or. .not. deterministic_inflate(inflate)) &
    call error_handler(E_ERR, 'ailes_inflate', 'the inflation hook needs one group and deterministic inflation', &
@@ -1657,7 +1658,7 @@ if (kinds_for /= ens_handle%my_num_vars) then
    if (allocated(kinds)) deallocate(kinds, qty_dist, qty_lower, qty_upper)
    allocate(kinds(max(ens_handle%my_num_vars, 1_i8)))
    do j = 1, ens_handle%my_num_vars
-      call get_state_meta_data(ens_handle%my_vars(j), qty = k)
+      call get_state_meta_data(ens_handle%my_vars(j), meta_loc, k)  ! positional: model_mods name it qty, var_type, ...
       kinds(j) = k
    end do
    nq = 1

@@ -30,13 +30,7 @@ use obs_def_mod,           only : obs_def_type, get_obs_def_error_variance, &
 
 use obs_kind_mod,          only : assimilate_this_type_of_obs, evaluate_this_type_of_obs, &
                                   use_ext_prior_this_type_of_obs, get_quantity_for_type_of_obs, &
-                                  get_name_for_type_of_obs, &
-                                  QTY_U_WIND_COMPONENT, QTY_V_WIND_COMPONENT, QTY_VERTICAL_VELOCITY, &
-                                  QTY_TEMPERATURE, QTY_SPECIFIC_HUMIDITY, QTY_VAPOR_MIXING_RATIO, &
-                                  QTY_POTENTIAL_TEMPERATURE, QTY_PRESSURE, QTY_SURFACE_PRESSURE, &
-                                  QTY_2M_TEMPERATURE, QTY_2M_VAPOR_MIXING_RATIO, QTY_2M_SPECIFIC_HUMIDITY, &
-                                  QTY_10M_U_WIND_COMPONENT, QTY_10M_V_WIND_COMPONENT, QTY_SURFACE_ELEVATION, &
-                                  QTY_RADAR_REFLECTIVITY, QTY_BRIGHTNESS_TEMPERATURE
+                                  get_name_for_type_of_obs, get_name_for_quantity
 
 use location_mod,          only : location_type, get_location, query_location
 
@@ -717,28 +711,30 @@ member_operator_record = .true.
 
 end function member_operator_record
 
-!> The members' operator for a quantity (les_da's member_fo.hpp codes; 0: none).
+!> The members' operator for a quantity (les_da's member_fo.hpp codes; 0: none). By the quantity's name, not its
+!> QTY_ constant: a model's preprocessed obs_kind_mod defines only the quantities of its own quantity files, and this
+!> module builds for every model.
 integer function member_operator_code(qty)
 integer, intent(in) :: qty
-select case (qty)
-   case (QTY_U_WIND_COMPONENT);       member_operator_code = 1
-   case (QTY_V_WIND_COMPONENT);       member_operator_code = 2
-   case (QTY_VERTICAL_VELOCITY);      member_operator_code = 3
-   case (QTY_TEMPERATURE);            member_operator_code = 4
-   case (QTY_SPECIFIC_HUMIDITY);      member_operator_code = 5
-   case (QTY_VAPOR_MIXING_RATIO);     member_operator_code = 6
-   case (QTY_POTENTIAL_TEMPERATURE);  member_operator_code = 7
-   case (QTY_PRESSURE);               member_operator_code = 8
-   case (QTY_SURFACE_PRESSURE);       member_operator_code = 9
-   case (QTY_2M_TEMPERATURE);         member_operator_code = 10
-   case (QTY_2M_VAPOR_MIXING_RATIO);  member_operator_code = 11
-   case (QTY_2M_SPECIFIC_HUMIDITY);   member_operator_code = 12
-   case (QTY_10M_U_WIND_COMPONENT);   member_operator_code = 13
-   case (QTY_10M_V_WIND_COMPONENT);   member_operator_code = 14
-   case (QTY_SURFACE_ELEVATION);      member_operator_code = 15
-   case (QTY_RADAR_REFLECTIVITY);     member_operator_code = 20
-   case (QTY_BRIGHTNESS_TEMPERATURE); member_operator_code = 30
-   case default;                      member_operator_code = 0
+select case (trim(get_name_for_quantity(qty)))
+   case ('QTY_U_WIND_COMPONENT');          member_operator_code = 1
+   case ('QTY_V_WIND_COMPONENT');          member_operator_code = 2
+   case ('QTY_VERTICAL_VELOCITY');         member_operator_code = 3
+   case ('QTY_TEMPERATURE');               member_operator_code = 4
+   case ('QTY_SPECIFIC_HUMIDITY');         member_operator_code = 5
+   case ('QTY_VAPOR_MIXING_RATIO');        member_operator_code = 6
+   case ('QTY_POTENTIAL_TEMPERATURE');     member_operator_code = 7
+   case ('QTY_PRESSURE');                  member_operator_code = 8
+   case ('QTY_SURFACE_PRESSURE');          member_operator_code = 9
+   case ('QTY_2M_TEMPERATURE');            member_operator_code = 10
+   case ('QTY_2M_VAPOR_MIXING_RATIO');     member_operator_code = 11
+   case ('QTY_2M_SPECIFIC_HUMIDITY');      member_operator_code = 12
+   case ('QTY_10M_U_WIND_COMPONENT');      member_operator_code = 13
+   case ('QTY_10M_V_WIND_COMPONENT');      member_operator_code = 14
+   case ('QTY_SURFACE_ELEVATION');         member_operator_code = 15
+   case ('QTY_RADAR_REFLECTIVITY');        member_operator_code = 20
+   case ('QTY_BRIGHTNESS_TEMPERATURE');    member_operator_code = 30
+   case default;                           member_operator_code = 0
 end select
 end function member_operator_code
 
