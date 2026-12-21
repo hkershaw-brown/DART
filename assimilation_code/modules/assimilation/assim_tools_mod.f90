@@ -699,30 +699,33 @@ SEQUENTIAL_OBS: do k = sched%batch_start(batch), sched%batch_start(batch+1) - 1
       call unpack_obs_info(recvbuf(next_pos(t)+1 : next_pos(t)+packet_len))
       next_pos(t) = next_pos(t) + packet_len
 
-   ! Following block is done only by the owner of this observation
-   !-----------------------------------------------------------------------
-   else if(obs_ens_handle%my_pe == owner) then
-      call get_owner_obs_info(owners_index)
+   else ! one observation at a time: the owner broadcasts its info
 
-      !Broadcast the info from this obs to all other processes
-      ! orig_obs_prior_mean and orig_obs_prior_var only used with adaptive inflation
-      ! my_inflate and my_inflate_sd only used with single state space inflation
-      ! vertvalue_obs_in_localization_coord and whichvert_real only used for vertical
-      ! coordinate transformation
-      whichvert_real = real(whichvert_obs_in_localization_coord, r8)
-      call broadcast_send(map_pe_to_task(obs_ens_handle, owner), obs_prior,    &
-         orig_obs_prior_mean, orig_obs_prior_var,                          &
-         scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
-         scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+      ! Following block is done only by the owner of this observation
+      !--------------------------------------------------------------------
+      if(obs_ens_handle%my_pe == owner) then
+         call get_owner_obs_info(owners_index)
 
-   ! Next block is done by processes that do NOT own this observation
-   !-----------------------------------------------------------------------
-   else
-      call broadcast_recv(map_pe_to_task(obs_ens_handle, owner), obs_prior,    &
-         orig_obs_prior_mean, orig_obs_prior_var,                          & 
-         scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
-         scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
-      whichvert_obs_in_localization_coord = nint(whichvert_real)
+         !Broadcast the info from this obs to all other processes
+         ! orig_obs_prior_mean and orig_obs_prior_var only used with adaptive inflation
+         ! my_inflate and my_inflate_sd only used with single state space inflation
+         ! vertvalue_obs_in_localization_coord and whichvert_real only used for vertical
+         ! coordinate transformation
+         whichvert_real = real(whichvert_obs_in_localization_coord, r8)
+         call broadcast_send(map_pe_to_task(obs_ens_handle, owner), obs_prior,    &
+            orig_obs_prior_mean, orig_obs_prior_var,                          &
+            scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
+            scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+
+      ! Next block is done by processes that do NOT own this observation
+      !--------------------------------------------------------------------
+      else
+         call broadcast_recv(map_pe_to_task(obs_ens_handle, owner), obs_prior,    &
+            orig_obs_prior_mean, orig_obs_prior_var,                          &
+            scalar1=obs_qc, scalar2=vertvalue_obs_in_localization_coord,      &
+            scalar3=whichvert_real, scalar4=my_inflate, scalar5=my_inflate_sd)
+         whichvert_obs_in_localization_coord = nint(whichvert_real)
+      endif
 
    endif
    !-----------------------------------------------------------------------
