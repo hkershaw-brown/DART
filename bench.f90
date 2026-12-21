@@ -98,8 +98,8 @@ do rep = 1, nrep
    call system_clock(t0); call dist_clamp (n, lat1, lat2, dlon, d2); call system_clock(t1)
    tc = tc + real(t1-t0, r8)/rate; s2 = s2 + d2(mod(rep,n)+1)
 enddo
-print '(A,F8.2,A,F8.2,A,F6.3,A,L2)', 'get_dist kernel   branch(ns/call)=', 1e9*tb/(n*nrep), &
-      '  clamp=', 1e9*tc/(n*nrep), '  clamp/branch=', tc/tb, '  identical=', all(d1 == d2)
+print '(A,F8.2,A,F8.2,A,SP,F7.2,SS,A,L2)', 'get_dist kernel   branch(ns/call)=', 1e9*tb/(n*nrep), &
+      '  clamp=', 1e9*tc/(n*nrep), '  clamp vs branch=', 100.0_r8*(tc - tb)/tb, '%  identical=', all(d1 == d2)
 
 do k = 1, 2
    call random_number(x)
@@ -116,8 +116,9 @@ do k = 1, 2
       call system_clock(t0); call acos_clamp (n, x, d2); call system_clock(t1)
       tc = tc + real(t1-t0, r8)/rate; s2 = s2 + d2(mod(rep,n)+1)
    enddo
-   print '(A,A,A,F8.2,A,F8.2,A,F6.3,A,L2)', 'acos only ', label(k), ' branch(ns/call)=', 1e9*tb/(n*nrep), &
-         '  clamp=', 1e9*tc/(n*nrep), '  clamp/branch=', tc/tb, '  identical=', all(d1 == d2)
+   print '(A,A,A,F8.2,A,F8.2,A,SP,F7.2,SS,A,L2)', 'acos only ', label(k), ' branch(ns/call)=', 1e9*tb/(n*nrep), &
+         '  clamp=', 1e9*tc/(n*nrep), '  clamp vs branch=', 100.0_r8*(tc - tb)/tb, '%  identical=', all(d1 == d2)
 enddo
+print '(A)', '(clamp vs branch: positive = clamp slower, negative = clamp faster)'
 if (s1 /= s2) print *, 'checksum differs', s1, s2
 end program
