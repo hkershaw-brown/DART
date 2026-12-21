@@ -52,7 +52,7 @@ use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,   
 
 use mpi_utilities_mod,    only : my_task_id, broadcast_send, broadcast_recv,              &
                                  sum_across_tasks, task_count, start_mpi_timer,           &
-                                 read_mpi_timer, task_sync
+                                 read_mpi_timer, task_sync, allgatherv_real
 
 use adaptive_inflate_mod, only : do_obs_inflate,  do_single_ss_inflate, do_ss_inflate,    &
                                  do_varying_ss_inflate,                                   &
@@ -90,7 +90,10 @@ use kde_distribution_mod, only : kde_cdf_params, inv_kde_cdf_params, obs_dist_ty
                                  obs_increment_kde
 
 use distribution_params_mod, only : distribution_params_type, deallocate_distribution_params
-                               
+
+use batch_schedule_mod, only : batch_schedule_type, build_batch_schedule, &
+                               serial_batch_schedule, destroy_batch_schedule
+
 
 implicit none
 private
@@ -193,6 +196,12 @@ logical  :: only_area_adapt  = .true.
 ! compared to previous versions of this namelist item.
 logical  :: distribute_mean  = .false.
 
+! If true, observations are grouped into batches whose localization discs
+! (radius 2*cutoff) do not overlap, and assimilated batch by batch.  The
+! result is identical to the serial (one observation at a time) algorithm.
+! See batch_schedule_mod.f90.
+logical  :: batch_observations = .false.
+
 namelist / assim_tools_nml / cutoff, sort_obs_inc,                         &
    spread_restoration, sampling_error_correction,                          &
    adaptive_localization_threshold, adaptive_cutoff_floor,                 &
@@ -201,7 +210,8 @@ namelist / assim_tools_nml / cutoff, sort_obs_inc,                         &
    special_localization_obs_types, special_localization_cutoffs,           &
    distribute_mean, close_obs_caching,                                     &
    adjust_obs_impact, obs_impact_filename, allow_any_impact_values,        &
-   convert_all_state_verticals_first, convert_all_obs_verticals_first
+   convert_all_state_verticals_first, convert_all_obs_verticals_first,     &
+   batch_observations
 
 !============================================================================
 
@@ -388,6 +398,13 @@ type(distribution_params_type) :: temp_dist_params
 logical  :: bounded_below, bounded_above
 real(r8) :: lower_bound,   upper_bound
 real(r8) :: probit_ens(ens_size)
+
+! Order in which observations are assimilated: batches of observations that
+! cannot interact (batch_observations = .true.), or one observation per batch.
+type(batch_schedule_type) :: sched
+integer :: batch, k, t, num_processed, num_packed, packet_len
+integer,  allocatable :: recvcounts(:), next_pos(:)
+real(r8), allocatable :: sendbuf(:), recvbuf(:)
 
 ! allocate rather than dump all this on the stack
 allocate(close_obs_dist(     obs_ens_handle%my_num_vars), &
@@ -581,16 +598,75 @@ endif
 
 allow_missing_in_state = get_missing_ok_status()
 
-! Loop through all the (global) observations sequentially
-SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
+! Decide the order the observations are assimilated in
+if (batch_observations) then
+   if (local_single_ss_inflate) then
+      write(msgstring,  *) 'batch_observations = .true. is not supported with single-value ', &
+                           'state space inflation'
+      write(msgstring2, *) 'the single inflation value is updated by every observation in turn'
+      call error_handler(E_ERR,'filter_assim:', msgstring, source, text2=msgstring2)
+   endif
+   call make_batch_schedule(obs_seq, keys, int(obs_ens_handle%num_vars), sched)
+else
+   call serial_batch_schedule(sched, int(obs_ens_handle%num_vars))
+endif
+
+num_processed = 0
+
+! Buffers for gathering each batch's observation info
+! packet: obs_prior(ens_size), orig_obs_prior_mean(num_groups),
+!         orig_obs_prior_var(num_groups), obs_qc, vertical value, which_vert
+packet_len = ens_size + 2*num_groups + 3
+if (batch_observations) then
+   allocate(sendbuf(max(1, sched%max_batch_size * packet_len)), &
+            recvbuf(max(1, sched%max_batch_size * packet_len)), &
+            recvcounts(task_count()), next_pos(task_count()))
+endif
+
+! Loop through the batches; within each batch, the (global) observations in order.
+! Without batching each batch is a single observation, which is the serial algorithm.
+BATCHES: do batch = 1, sched%num_batches
+
+   ! With batching, the owners of all of this batch's observations send their
+   ! info to every task at once: one collective per batch instead of one
+   ! broadcast per observation.  No observation in a batch changes another's
+   ! prior, so the owners can prepare them all before any is assimilated.
+   GATHER_BATCH: if (batch_observations) then
+      num_packed = 0
+      recvcounts(:) = 0
+      do k = sched%batch_start(batch), sched%batch_start(batch+1) - 1
+         i = sched%batch_obs(k)
+         call get_var_owner_index(obs_ens_handle, int(i,i8), owner, owners_index)
+         t = map_pe_to_task(obs_ens_handle, owner) + 1
+         recvcounts(t) = recvcounts(t) + packet_len
+         if (obs_ens_handle%my_pe == owner) then
+            call get_owner_obs_info(owners_index)
+            call pack_obs_info(sendbuf(num_packed+1 : num_packed+packet_len))
+            num_packed = num_packed + packet_len
+         endif
+      enddo
+
+      call allgatherv_real(sendbuf, num_packed, recvbuf, recvcounts)
+
+      ! Where each task's packets start in recvbuf (task order)
+      next_pos(1) = 0
+      do t = 2, size(next_pos)
+         next_pos(t) = next_pos(t-1) + recvcounts(t-1)
+      enddo
+   endif GATHER_BATCH
+
+SEQUENTIAL_OBS: do k = sched%batch_start(batch), sched%batch_start(batch+1) - 1
+   i = sched%batch_obs(k)
+   num_processed = num_processed + 1
+
    ! Some compilers do not like mod by 0, so test first.
-   if (print_every_nth_obs > 0) nth_obs = mod(i, print_every_nth_obs)
+   if (print_every_nth_obs > 0) nth_obs = mod(num_processed, print_every_nth_obs)
 
    ! If requested, print out a message every Nth observation
    ! to indicate progress is being made and to allow estimates
    ! of how long the assim will take.
    if (nth_obs == 0) then
-      write(msgstring, '(2(A,I8))') 'Processing observation ', i, &
+      write(msgstring, '(2(A,I8))') 'Processing observation ', num_processed, &
                                          ' of ', obs_ens_handle%num_vars
       if (print_timestamps == 0) then
          call error_handler(E_MSG,'filter_assim',msgstring)
@@ -616,38 +692,17 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
    ! Find out who has this observation and where it is
    call get_var_owner_index(obs_ens_handle, int(i,i8), owner, owners_index)
 
+   if (batch_observations) then
+      ! The owner already sent this observation's info with the rest of
+      ! the batch (see GATHER_BATCH above); take it from the gathered buffer.
+      t = map_pe_to_task(obs_ens_handle, owner) + 1
+      call unpack_obs_info(recvbuf(next_pos(t)+1 : next_pos(t)+packet_len))
+      next_pos(t) = next_pos(t) + packet_len
+
    ! Following block is done only by the owner of this observation
    !-----------------------------------------------------------------------
-   if(obs_ens_handle%my_pe == owner) then
-      ! each task has its own subset of all obs.  if they were converted in the
-      ! vertical up above, then we need to broadcast the new values to all the other
-      ! tasks so they're computing the right distances when applying the increments.
-      if (is_doing_vertical_conversion) then
-         vertvalue_obs_in_localization_coord = query_location(my_obs_loc(owners_index), "VLOC")
-         whichvert_obs_in_localization_coord = query_location(my_obs_loc(owners_index), "WHICH_VERT")
-      else
-         vertvalue_obs_in_localization_coord = 0.0_r8
-         whichvert_obs_in_localization_coord = 0
-      endif
-
-      obs_qc = obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, owners_index)
-
-      ! Only value of 0 for DART QC field should be assimilated
-      IF_QC_IS_OKAY: if(nint(obs_qc) ==0) then
-         ! Note that these are before DA starts, so can be different from current obs_prior
-         orig_obs_prior_mean = obs_ens_handle%copies(OBS_PRIOR_MEAN_START: &
-            OBS_PRIOR_MEAN_END, owners_index)
-         orig_obs_prior_var  = obs_ens_handle%copies(OBS_PRIOR_VAR_START:  &
-            OBS_PRIOR_VAR_END, owners_index)
-
-         ! Convert this observation ensemble from probit back to regular space if to_probit was successful
-         if(obs_probit_trans_ok(owners_index)) then 
-            call transform_from_probit(ens_size, obs_ens_handle%copies(1:ens_size, owners_index) , &
-               obs_dist_params(owners_index), obs_ens_handle%copies(1:ens_size, owners_index))
-         endif
-
-         obs_prior = obs_ens_handle%copies(1:ens_size, owners_index)
-      endif IF_QC_IS_OKAY
+   else if(obs_ens_handle%my_pe == owner) then
+      call get_owner_obs_info(owners_index)
 
       !Broadcast the info from this obs to all other processes
       ! orig_obs_prior_mean and orig_obs_prior_var only used with adaptive inflation
@@ -834,6 +889,10 @@ SEQUENTIAL_OBS: do i = 1, obs_ens_handle%num_vars
       end do OBS_UPDATE
    endif
 end do SEQUENTIAL_OBS
+end do BATCHES
+
+call destroy_batch_schedule(sched)
+if (batch_observations) deallocate(sendbuf, recvbuf, recvcounts, next_pos)
 
 ! Do the inverse probit transform for state variables
 call transform_all_from_probit(ens_size, ens_handle%my_num_vars, ens_handle%copies, &
@@ -905,7 +964,181 @@ deallocate(close_state_dist,      &
 
 ! end dealloc
 
+contains
+
+!-------------------------------------------------------------
+!> Done only by the owner of an observation: get the info every task needs to
+!> assimilate it into obs_prior, orig_obs_prior_mean/var, obs_qc and the
+!> vertical location values (host variables of filter_assim).
+
+subroutine get_owner_obs_info(owners_index)
+
+integer, intent(in) :: owners_index
+
+! each task has its own subset of all obs.  if they were converted in the
+! vertical up above, then we need to broadcast the new values to all the other
+! tasks so they're computing the right distances when applying the increments.
+if (is_doing_vertical_conversion) then
+   vertvalue_obs_in_localization_coord = query_location(my_obs_loc(owners_index), "VLOC")
+   whichvert_obs_in_localization_coord = query_location(my_obs_loc(owners_index), "WHICH_VERT")
+else
+   vertvalue_obs_in_localization_coord = 0.0_r8
+   whichvert_obs_in_localization_coord = 0
+endif
+
+obs_qc = obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, owners_index)
+
+! Only value of 0 for DART QC field should be assimilated
+IF_QC_IS_OKAY: if(nint(obs_qc) ==0) then
+   ! Note that these are before DA starts, so can be different from current obs_prior
+   orig_obs_prior_mean = obs_ens_handle%copies(OBS_PRIOR_MEAN_START: &
+      OBS_PRIOR_MEAN_END, owners_index)
+   orig_obs_prior_var  = obs_ens_handle%copies(OBS_PRIOR_VAR_START:  &
+      OBS_PRIOR_VAR_END, owners_index)
+
+   ! Convert this observation ensemble from probit back to regular space if to_probit was successful
+   if(obs_probit_trans_ok(owners_index)) then
+      call transform_from_probit(ens_size, obs_ens_handle%copies(1:ens_size, owners_index) , &
+         obs_dist_params(owners_index), obs_ens_handle%copies(1:ens_size, owners_index))
+   endif
+
+   obs_prior = obs_ens_handle%copies(1:ens_size, owners_index)
+endif IF_QC_IS_OKAY
+
+end subroutine get_owner_obs_info
+
+!-------------------------------------------------------------
+!> Pack the info from get_owner_obs_info into one packet of packet_len reals.
+
+subroutine pack_obs_info(packet)
+
+real(r8), intent(out) :: packet(:)
+
+integer :: n
+
+n = 0
+packet(n+1:n+ens_size)   = obs_prior;           n = n + ens_size
+packet(n+1:n+num_groups) = orig_obs_prior_mean; n = n + num_groups
+packet(n+1:n+num_groups) = orig_obs_prior_var;  n = n + num_groups
+packet(n+1) = obs_qc
+packet(n+2) = vertvalue_obs_in_localization_coord
+packet(n+3) = real(whichvert_obs_in_localization_coord, r8)
+
+end subroutine pack_obs_info
+
+!-------------------------------------------------------------
+!> Inverse of pack_obs_info.
+
+subroutine unpack_obs_info(packet)
+
+real(r8), intent(in) :: packet(:)
+
+integer :: n
+
+n = 0
+obs_prior           = packet(n+1:n+ens_size);   n = n + ens_size
+orig_obs_prior_mean = packet(n+1:n+num_groups); n = n + num_groups
+orig_obs_prior_var  = packet(n+1:n+num_groups); n = n + num_groups
+obs_qc = packet(n+1)
+vertvalue_obs_in_localization_coord = packet(n+2)
+whichvert_obs_in_localization_coord = nint(packet(n+3))
+
+end subroutine unpack_obs_info
+
 end subroutine filter_assim
+
+!-------------------------------------------------------------
+
+!> Build the batch schedule for the num_obs observations keys(1:num_obs).
+!> Every task has the whole obs sequence, so every task builds the same
+!> schedule without communication.
+!>
+!> An observation's reach is 2 * its localization cutoff: no state element
+!> or observation further away than that is changed by it.  Adaptive
+!> localization can only shrink this.
+
+subroutine make_batch_schedule(obs_seq, keys, num_obs, sched)
+
+type(obs_sequence_type),   intent(in)    :: obs_seq
+integer,                   intent(in)    :: keys(:)
+integer,                   intent(in)    :: num_obs
+type(batch_schedule_type), intent(inout) :: sched
+
+type(location_type), allocatable :: locs(:)
+real(r8),            allocatable :: reach(:)
+logical,             allocatable :: type_checked(:)
+type(obs_type)     :: observation
+type(obs_def_type) :: obs_def
+type(location_type) :: dummyloc
+integer :: i, obs_type_ind, obs_qty
+
+allocate(locs(num_obs), reach(num_obs), type_checked(num_types))
+type_checked(:) = .false.
+
+call init_obs(observation, get_num_copies(obs_seq), get_num_qc(obs_seq))
+
+do i = 1, num_obs
+   call get_obs_from_key(obs_seq, keys(i), observation)
+   call get_obs_def(observation, obs_def)
+   locs(i)      = get_obs_def_location(obs_def)
+   obs_type_ind = get_obs_def_type_of_obs(obs_def)
+
+   ! Same cutoff choice as the assimilation loop in filter_assim
+   if (obs_type_ind > 0) then
+      reach(i) = 2.0_r8 * cutoff_list(obs_type_ind)
+      if (type_checked(obs_type_ind)) cycle
+      type_checked(obs_type_ind) = .true.
+      obs_qty = get_quantity_for_type_of_obs(obs_type_ind)
+   else
+      reach(i) = 2.0_r8 * cutoff
+      call get_state_meta_data(-1 * int(obs_type_ind,i8), dummyloc, obs_qty)  ! identity obs
+   endif
+
+   call check_batch_filter_kind(obs_qty)
+enddo
+
+call destroy_obs(observation)
+
+call build_batch_schedule(sched, num_obs, locs, reach)
+
+if (num_obs > 0) then
+   write(msgstring, '(A,I10,A,I10,A)') 'batch_observations: ', num_obs, &
+                                       ' observations in ', sched%num_batches, ' batches'
+   write(msgstring2, '(A,I10,A,F12.2)') 'largest batch ', sched%max_batch_size, &
+                                       ', mean batch size ', real(num_obs, r8) / sched%num_batches
+   call error_handler(E_MSG, 'filter_assim:', msgstring, text2=msgstring2)
+endif
+
+deallocate(locs, reach, type_checked)
+
+end subroutine make_batch_schedule
+
+!-------------------------------------------------------------
+
+!> Batching gives the serial answer only for deterministic observation
+!> increments.  The stochastic filters draw random numbers in observation
+!> order, so reordering would change the result.
+
+subroutine check_batch_filter_kind(obs_qty)
+
+integer, intent(in) :: obs_qty
+
+integer  :: filter_kind
+logical  :: bounded_below, bounded_above
+real(r8) :: lower_bound, upper_bound
+
+call obs_inc_info(obs_qty, filter_kind, bounded_below, bounded_above, &
+                  lower_bound, upper_bound)
+
+if (filter_kind == ENKF .or. filter_kind == KERNEL) then
+   write(msgstring,  *) 'batch_observations = .true. is not supported with the stochastic ', &
+                        'filter kinds (ENKF, KERNEL)'
+   write(msgstring2, *) 'they draw random numbers in observation order; ', &
+                        'use a deterministic filter kind or set batch_observations = .false.'
+   call error_handler(E_ERR, 'filter_assim:', msgstring, source, text2=msgstring2)
+endif
+
+end subroutine check_batch_filter_kind
 
 !-------------------------------------------------------------
 

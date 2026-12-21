@@ -172,6 +172,7 @@ namelist.
       allow_any_impact_values           = .false.
       convert_all_obs_verticals_first   = .true.
       convert_all_state_verticals_first = .false.
+      batch_observations                = .false.
       special_localization_obs_types    = 'null'
       special_localization_cutoffs      = -888888.0
      /
@@ -316,6 +317,39 @@ Description of each namelist entry
    get_state_meta_data() never used to do vertical conversions, leave it .false.. The results should be the same but the
    run time may be impacted by doing unneeded conversions up front. For models without vertical conversion choices the
    setting of this item has no impact.
+
+``batch_observations``
+   *type:* logical
+
+   If ``.true.``, observations are assimilated in batches instead of strictly one at a time. The result is
+   identical, bit for bit, to ``.false.``.
+
+   Each observation reaches as far as its localization radius, 2 × its cutoff (including any
+   ``special_localization_cutoffs``). Two observations *touch* if they are closer than the sum of their two radii. Only
+   observations that touch can affect each other: update the same state element, or one update the other's prior.
+   Each observation goes in the batch after the latest batch of any *earlier* observation it touches, so no two
+   observations in a batch touch, and every touching pair is assimilated in the original order. The owners of a
+   batch's observations then send them to all tasks in one collective, instead of one broadcast per observation.
+
+   The schedule uses horizontal distance only, which is never more than the localization distance. With
+   ``threed_sphere`` locations, observations at the same horizontal location (for example the levels of a profile)
+   therefore go in separate batches. A message in the log gives the number of batches and the largest and mean batch
+   size.
+
+   Restrictions when ``.true.``:
+
+   - Only the ``oned`` and ``threed_sphere`` location modules are supported.
+   - ``threed_sphere`` requires ``location_nml:approximate_distance = .false.``: the table-lookup distances are not
+     accurate enough.
+   - Not allowed with single-value state space inflation (``inf_flavor = 3``), or with the stochastic filter kinds
+     ``ENKF`` and ``KERNEL``.
+   - A model's own ``get_close_obs`` or ``get_close_state`` may change distances or remove items, but an observation
+     must only update items whose horizontal distance from it is less than 2 × its cutoff. ``pywatershed`` and
+     ``wrf_hydro`` break this: they find items for streamflow observations along the river network, and
+     ``wrf_hydro`` also chooses them from the current state. Do not use ``batch_observations`` with these models.
+
+   With ``adaptive_localization_threshold`` there is still one cross-task sum per observation. With
+   ``output_localization_diagnostics`` the diagnostics file is written in batch order.
 
 ``special_localization_obs_types``
    *type:* character(len=32), dimension(:)

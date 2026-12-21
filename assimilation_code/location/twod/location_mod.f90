@@ -19,7 +19,7 @@ use ensemble_manager_mod, only : ensemble_type
 implicit none
 private
 
-public :: location_type, get_location, set_location, &
+public :: location_type, get_horizontal_location, get_location, set_location, &
           set_location_missing, is_location_in_region, get_maxdist, &
           write_location, read_location, interactive_location, query_location, &
           LocationDims, LocationName, LocationLName, LocationStorageOrder, LocationUnits, &
@@ -682,6 +682,23 @@ integer,             intent(out)   :: istatus
 istatus = 0
 
 end subroutine convert_vertical_state
+
+!----------------------------------------------------------------------------
+
+!> Horizontal-only copy of a location, used by batch_schedule_mod.
+!> Not yet supported for this location module.
+
+function get_horizontal_location(loc)
+
+type(location_type), intent(in) :: loc
+type(location_type)             :: get_horizontal_location
+
+call error_handler(E_ERR, 'get_horizontal_location', &
+   'assim_tools_nml:batch_observations is not supported for this location module', source)
+
+get_horizontal_location = loc
+
+end function get_horizontal_location
 
 !----------------------------------------------------------------------------
 ! end of location/twod/location_mod.f90

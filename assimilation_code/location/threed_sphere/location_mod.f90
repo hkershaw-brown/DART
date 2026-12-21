@@ -34,7 +34,7 @@ use ensemble_manager_mod, only : ensemble_type
 implicit none
 private
 
-public :: location_type, get_location, set_location, &
+public :: location_type, get_horizontal_location, get_location, set_location, &
           set_location_missing, is_location_in_region, get_maxdist, &
           write_location, read_location, interactive_location, query_location, &
           LocationDims, LocationName, LocationLName, LocationStorageOrder, LocationUnits, &
@@ -2420,6 +2420,37 @@ endif
 
 
 end subroutine print_get_close_type
+
+!----------------------------------------------------------------------------
+
+!> Return a copy of loc with the vertical removed (which_vert = VERTISUNDEF).
+!> get_dist() and get_close() compute only the great-circle horizontal
+!> distance when either location is VERTISUNDEF.  Used by batch_schedule_mod:
+!> the horizontal distance is never larger than the localization distance.
+
+function get_horizontal_location(loc)
+
+type(location_type), intent(in) :: loc
+type(location_type)             :: get_horizontal_location
+
+if ( .not. module_initialized ) call initialize_module
+
+! Batching relies on distances obeying the triangle inequality to within
+! rounding.  The table-lookup distances can be wrong by several hundredths
+! of a radian, so two observations that both update a state element could
+! be scheduled in the same batch.
+if (approximate_distance) then
+   write(msgstring,  '(A)') 'assim_tools_nml:batch_observations requires location_nml:approximate_distance = .false.'
+   write(msgstring1, '(A)') 'table-lookup distances are not accurate enough to guarantee batches do not interact'
+   call error_handler(E_ERR, 'get_horizontal_location', msgstring, source, text2=msgstring1)
+endif
+
+get_horizontal_location%lon        = loc%lon
+get_horizontal_location%lat        = loc%lat
+get_horizontal_location%vloc       = 0.0_r8
+get_horizontal_location%which_vert = VERTISUNDEF
+
+end function get_horizontal_location
 
 !----------------------------------------------------------------------------
 ! end of location/threed_sphere/location_mod.f90

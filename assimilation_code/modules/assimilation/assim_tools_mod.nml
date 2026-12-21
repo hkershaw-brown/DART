@@ -32,6 +32,7 @@
    allow_any_impact_values           = .false.
    convert_all_obs_verticals_first   = .true.
    convert_all_state_verticals_first = .false.
+   batch_observations                = .false.
    special_localization_obs_types    = 'null'
    special_localization_cutoffs      = -888888.0
   /

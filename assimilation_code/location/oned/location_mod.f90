@@ -19,7 +19,7 @@ use default_location_mod, only : has_vertical_choice, vertical_localization_on, 
 implicit none
 private
 
-public :: location_type, get_location, set_location, &
+public :: location_type, get_horizontal_location, get_location, set_location, &
           set_location_missing, is_location_in_region, get_maxdist, &
           write_location, read_location, interactive_location, query_location, &
           LocationDims, LocationName, LocationLName, LocationStorageOrder, LocationUnits, &
@@ -567,6 +567,23 @@ integer,             intent(out)   :: status
 status = 0
 
 end subroutine convert_vertical_state
+
+!----------------------------------------------------------------------------
+
+!> Return a copy of loc suitable for horizontal-only distance computations.
+!> Used by batch_schedule_mod.  oned locations have no vertical, so this is
+!> the location itself.
+
+function get_horizontal_location(loc)
+
+type(location_type), intent(in) :: loc
+type(location_type)             :: get_horizontal_location
+
+if ( .not. module_initialized ) call initialize_module
+
+get_horizontal_location = loc
+
+end function get_horizontal_location
 
 !----------------------------------------------------------------------------
 ! end of location/oned/location_mod.f90

@@ -77,7 +77,8 @@ public :: initialize_mpi_utilities, finalize_mpi_utilities,                  &
           broadcast_send, broadcast_recv, shell_execute, sleep_seconds,      &
           sum_across_tasks, get_dart_mpi_comm, datasize, send_minmax_to,     &
           get_from_fwd, get_from_mean, broadcast_flag, start_mpi_timer,      &
-          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max
+          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max, &
+          allgatherv_real
 
 character(len=*), parameter :: source = 'mpi_utilities_mod.f90'
 
@@ -1355,6 +1356,55 @@ endif
 sum = localsum(1)
 
 end subroutine sum_across_tasks_real
+
+!-----------------------------------------------------------------------------
+
+!> Gather a variable-length real array from every task onto every task
+!> (MPI_Allgatherv).  recvcounts(t+1) is the number of items task t sends;
+!> recvbuf holds them in task order, task 0 first.  Every task must call this.
+
+subroutine allgatherv_real(sendbuf, sendcount, recvbuf, recvcounts)
+ real(r8), intent(in)    :: sendbuf(:)
+ integer,  intent(in)    :: sendcount
+ real(r8), intent(inout) :: recvbuf(:)
+ integer,  intent(in)    :: recvcounts(:)
+
+integer :: errcode, i
+integer :: displs(total_tasks)
+
+if ( .not. module_initialized ) then
+   write(errstring, *) 'initialize_mpi_utilities() must be called first'
+   call error_handler(E_ERR,'allgatherv_real', errstring, source)
+endif
+
+if (size(recvcounts) /= total_tasks) then
+   write(errstring, '(a,i8,a,i8)') 'recvcounts has size ', size(recvcounts), &
+                                   ' but must equal the number of tasks ', total_tasks
+   call error_handler(E_ERR,'allgatherv_real', errstring, source)
+endif
+
+if (recvcounts(myrank+1) /= sendcount .or. sendcount > size(sendbuf) .or. &
+    sum(recvcounts) > size(recvbuf)) then
+   write(errstring, '(a,3i10)') 'inconsistent counts: sendcount, recvcounts(me), sum(recvcounts) ', &
+                                sendcount, recvcounts(myrank+1), sum(recvcounts)
+   call error_handler(E_ERR,'allgatherv_real', errstring, source)
+endif
+
+displs(1) = 0
+do i = 2, total_tasks
+   displs(i) = displs(i-1) + recvcounts(i-1)
+enddo
+
+if (verbose) write(*,*) "PE", myrank, ": Allgatherv called, sending ", sendcount
+
+call MPI_Allgatherv(sendbuf, sendcount, datasize, recvbuf, recvcounts, displs, &
+                    datasize, my_local_comm, errcode)
+if (errcode /= MPI_SUCCESS) then
+   write(errstring, '(a,i8)') 'MPI_Allgatherv returned error code ', errcode
+   call error_handler(E_ERR,'allgatherv_real', errstring, source)
+endif
+
+end subroutine allgatherv_real
 
 !-----------------------------------------------------------------------------
 

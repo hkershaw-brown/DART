@@ -53,7 +53,8 @@ public :: initialize_mpi_utilities, finalize_mpi_utilities,                  &
           broadcast_send, broadcast_recv, shell_execute, sleep_seconds,      &
           sum_across_tasks, get_dart_mpi_comm, datasize, send_minmax_to,     &
           get_from_fwd, get_from_mean, broadcast_flag, start_mpi_timer,      &
-          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max
+          read_mpi_timer, send_sum_to, get_global_max, all_reduce_min_max, &
+          allgatherv_real
 
 character(len=*), parameter :: source = 'null_mpi_utilities_mod.f90'
 
@@ -342,6 +343,26 @@ subroutine sum_across_tasks_real(addend, sum)
 sum = addend
 
 end subroutine sum_across_tasks_real
+
+!-----------------------------------------------------------------------------
+
+!> Gather a variable-length real array from every task onto every task.
+!> With a single task this is a copy.
+
+subroutine allgatherv_real(sendbuf, sendcount, recvbuf, recvcounts)
+ real(r8), intent(in)    :: sendbuf(:)
+ integer,  intent(in)    :: sendcount
+ real(r8), intent(inout) :: recvbuf(:)
+ integer,  intent(in)    :: recvcounts(:)
+
+if (size(recvcounts) /= 1 .or. recvcounts(1) /= sendcount .or. &
+    sendcount > size(sendbuf) .or. sendcount > size(recvbuf)) then
+   call error_handler(E_ERR,'allgatherv_real', 'inconsistent counts', source)
+endif
+
+recvbuf(1:sendcount) = sendbuf(1:sendcount)
+
+end subroutine allgatherv_real
 
 !-----------------------------------------------------------------------------
 
